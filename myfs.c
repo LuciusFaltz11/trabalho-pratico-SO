@@ -93,9 +93,6 @@ static int lookupName(Disk *d, unsigned int dirIno, const char *name,
                       unsigned int *child);
 static int dirInsert(Disk *d, unsigned int dirIno, const char *name,
                      unsigned int child);
-static int dirRemove(Disk *d, unsigned int dirIno, const char *name,
-                     unsigned int *child);
-static int dirIsEmpty(Disk *d, Inode *dir);
 static unsigned int createObject(Disk *d, unsigned int parent,
                                  const char *name, unsigned int type);
 static int resolvePath(Disk *d, const char *path, unsigned int finalType,
@@ -602,59 +599,6 @@ static int dirInsert(Disk *d, unsigned int dirIno, const char *name,
 	return rc;
 }
 
-static int dirRemove(Disk *d, unsigned int dirIno, const char *name,
-                     unsigned int *child) {
-	Inode *dir;
-	unsigned int size, es, off;
-
-	dir = inodeLoad(dirIno, d);
-	if (!dir) return -1;
-	if (inodeGetFileType(dir) != FILETYPE_DIR) {
-		free(dir);
-		return -1;
-	}
-	size = inodeGetFileSize(dir);
-	es = dirEntrySize();
-	for (off = 0; off + es <= size; off += es) {
-		unsigned char raw[MYFS_ENTRY_SIZE];
-		unsigned int ino;
-		char ename[MAX_FILENAME_LENGTH + 1];
-		if (ioBytes(d, dir, off, (char *)raw, es, 0) != (int)es) {
-			free(dir);
-			return -1;
-		}
-		unpackEntry(raw, &ino, ename);
-		if (ino != 0 && strcmp(ename, name) == 0) {
-			packEntry(raw, 0, "");
-			if (ioBytes(d, dir, off, (char *)raw, es, 1) != (int)es) {
-				free(dir);
-				return -1;
-			}
-			*child = ino;
-			free(dir);
-			return 0;
-		}
-	}
-	free(dir);
-	return -1;
-}
-
-static int dirIsEmpty(Disk *d, Inode *dir) {
-	unsigned int size = inodeGetFileSize(dir);
-	unsigned int es = dirEntrySize();
-	unsigned int off;
-
-	for (off = 0; off + es <= size; off += es) {
-		unsigned char raw[MYFS_ENTRY_SIZE];
-		unsigned int ino;
-		char ename[MAX_FILENAME_LENGTH + 1];
-		if (ioBytes(d, dir, off, (char *)raw, es, 0) != (int)es) return -1;
-		unpackEntry(raw, &ino, ename);
-		if (ino != 0) return 0;
-	}
-	return 1;
-}
-
 static unsigned int createObject(Disk *d, unsigned int parent,
                                  const char *name, unsigned int type) {
 	unsigned int ino, addr;
@@ -831,25 +775,6 @@ static int allocFd(Disk *d, unsigned int inumber, unsigned int type) {
 		}
 	}
 	return -1;
-}
-
-static int dropRefAndMaybeFree(Disk *d, unsigned int inumber) {
-	Inode *i;
-	unsigned int refs;
-
-	i = inodeLoad(inumber, d);
-	if (!i) return -1;
-	refs = inodeGetRefCount(i);
-	if (refs > 0) refs--;
-	inodeSetRefCount(i, refs);
-	if (inodeSave(i) < 0) {
-		free(i);
-		return -1;
-	}
-	free(i);
-	if (refs == 0 && openCount(inumber) == 0)
-		return releaseInode(d, inumber);
-	return 0;
 }
 
 static int closeCommon(int fd, unsigned int type) {
@@ -1090,6 +1015,85 @@ int myFSClose (int fd) {
 	return closeCommon(fd, FILETYPE_REGULAR);
 }
 
+/*
+ * Funcoes riscadas em vermelho no enunciado. Nao fazem parte da entrega.
+ * O corpo original fica comentado. As versoes ativas, logo abaixo, so
+ * devolvem erro: o VFS exige os ponteiros na hora de registrar o MyFS.
+ *
+ * dirRemove, dirIsEmpty e dropRefAndMaybeFree so eram usadas por unlink.
+ *
+static int dirRemove(Disk *d, unsigned int dirIno, const char *name,
+                     unsigned int *child) {
+	Inode *dir;
+	unsigned int size, es, off;
+
+	dir = inodeLoad(dirIno, d);
+	if (!dir) return -1;
+	if (inodeGetFileType(dir) != FILETYPE_DIR) {
+		free(dir);
+		return -1;
+	}
+	size = inodeGetFileSize(dir);
+	es = dirEntrySize();
+	for (off = 0; off + es <= size; off += es) {
+		unsigned char raw[MYFS_ENTRY_SIZE];
+		unsigned int ino;
+		char ename[MAX_FILENAME_LENGTH + 1];
+		if (ioBytes(d, dir, off, (char *)raw, es, 0) != (int)es) {
+			free(dir);
+			return -1;
+		}
+		unpackEntry(raw, &ino, ename);
+		if (ino != 0 && strcmp(ename, name) == 0) {
+			packEntry(raw, 0, "");
+			if (ioBytes(d, dir, off, (char *)raw, es, 1) != (int)es) {
+				free(dir);
+				return -1;
+			}
+			*child = ino;
+			free(dir);
+			return 0;
+		}
+	}
+	free(dir);
+	return -1;
+}
+
+static int dirIsEmpty(Disk *d, Inode *dir) {
+	unsigned int size = inodeGetFileSize(dir);
+	unsigned int es = dirEntrySize();
+	unsigned int off;
+
+	for (off = 0; off + es <= size; off += es) {
+		unsigned char raw[MYFS_ENTRY_SIZE];
+		unsigned int ino;
+		char ename[MAX_FILENAME_LENGTH + 1];
+		if (ioBytes(d, dir, off, (char *)raw, es, 0) != (int)es) return -1;
+		unpackEntry(raw, &ino, ename);
+		if (ino != 0) return 0;
+	}
+	return 1;
+}
+
+static int dropRefAndMaybeFree(Disk *d, unsigned int inumber) {
+	Inode *i;
+	unsigned int refs;
+
+	i = inodeLoad(inumber, d);
+	if (!i) return -1;
+	refs = inodeGetRefCount(i);
+	if (refs > 0) refs--;
+	inodeSetRefCount(i, refs);
+	if (inodeSave(i) < 0) {
+		free(i);
+		return -1;
+	}
+	free(i);
+	if (refs == 0 && openCount(inumber) == 0)
+		return releaseInode(d, inumber);
+	return 0;
+}
+
 int myFSOpenDir (Disk *d, const char *path) {
 	unsigned int ino;
 	if (!fsMounted || d != fsDisk || !path) return -1;
@@ -1190,7 +1194,6 @@ int myFSUnlink (int fd, const char *filename) {
 	type = inodeGetFileType(target);
 	if (type == FILETYPE_DIR) {
 		if (openCount(child) > 0) {
-			/* Devolve a entrada: o diretorio ainda esta' aberto. */
 			dirInsert(f->disk, f->inumber, filename, child);
 			free(target);
 			return -1;
@@ -1208,6 +1211,38 @@ int myFSUnlink (int fd, const char *filename) {
 
 int myFSCloseDir (int fd) {
 	return closeCommon(fd, FILETYPE_DIR);
+}
+*/
+
+int myFSOpenDir (Disk *d, const char *path) {
+	(void)d;
+	(void)path;
+	return -1;
+}
+
+int myFSReadDir (int fd, char *filename, unsigned int *inumber) {
+	(void)fd;
+	(void)filename;
+	(void)inumber;
+	return -1;
+}
+
+int myFSLink (int fd, const char *filename, unsigned int inumber) {
+	(void)fd;
+	(void)filename;
+	(void)inumber;
+	return -1;
+}
+
+int myFSUnlink (int fd, const char *filename) {
+	(void)fd;
+	(void)filename;
+	return -1;
+}
+
+int myFSCloseDir (int fd) {
+	(void)fd;
+	return -1;
 }
 
 static FSInfo myfsInfo = {
