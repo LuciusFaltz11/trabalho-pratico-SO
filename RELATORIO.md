@@ -26,7 +26,7 @@ No PDF, dois trechos estão em vermelho e riscados:
 1. A frase que diz que o sistema **não precisa** permitir subdiretórios e que só existe a raiz.
 2. Os protótipos `myFSOpenDir`, `myFSReadDir`, `myFSLink`, `myFSUnlink` e `myFSCloseDir`.
 
-Essas cinco funções estão comentadas em `myfs.c`. O corpo que chegou a ser escrito permanece no comentário, só como referência. O que compila é um retorno `-1`, porque o `FSInfo` do VFS exige os cinco ponteiros na hora do registro. O menu de diretórios do simulador, portanto, falha. Arquivo na raiz continua valendo: `myFSOpen("/nome")` cria o arquivo no diretório raiz, que o próprio `format` já deixa pronto.
+Essas cinco funções ficaram como vieram no esqueleto: cada uma devolve `-1`. O menu de diretórios do simulador, portanto, falha. Arquivo na raiz continua valendo: `myFSOpen("/nome")` cria o arquivo no diretório raiz, que o próprio `format` já deixa pronto.
 
 ## Restrições que vieram prontas na base
 
@@ -233,7 +233,7 @@ Descritor inválido, descritor de outro tipo, ou operação com o volume desmont
 
 ## Referências
 
-Todo nome criado por `myFSOpen` é uma referência. O contador do i-node nasce em 1 e permanece assim: `myFSLink` e `myFSUnlink` estão comentadas, então não há segundo nome nem apagar entrada pelo menu. O arquivo continua no disco enquanto o volume existir. `myFSClose` ainda libera o i-node se o contador chegar a 0, caminho que hoje só ocorreria se o link/unlink fossem reativados.
+Todo nome criado por `myFSOpen` é uma referência. O contador do i-node nasce em 1. `myFSLink` e `myFSUnlink` continuam como no esqueleto e devolvem `-1`, então não há segundo nome nem apagar entrada pelo menu. O arquivo continua no disco enquanto o volume existir.
 
 ## Função por função
 
@@ -282,7 +282,7 @@ Só fecha descritor de arquivo. Se este era o último descritor e o contador de 
 
 ### `myFSOpenDir`, `myFSReadDir`, `myFSLink`, `myFSUnlink`, `myFSCloseDir`
 
-Riscadas no PDF e comentadas no fonte. Cada uma devolve `-1`. O corpo que abre diretório, lista entrada, cria link, remove nome e fecha diretório está no comentário imediatamente acima dessas versões, caso precise ser reativado.
+Riscadas no PDF e mantidas como no esqueleto original. Cada uma devolve `-1`.
 
 ## O que cada campo do i-node significa no MyFS
 
@@ -317,8 +317,8 @@ Um roteiro curto, com as teclas do menu:
 5. Arquivo na raiz: **I** (file operations) → **O**pen, caminho `/hello`.
 6. **W**rite pede só a quantidade de bytes. O simulador **não lê o texto digitado**: ele repete o próprio caminho. Escrever 11 bytes em `/hello` grava `"/hello/hell"`.
 7. O cursor ficou no fim. **C**lose e **O**pen de novo, depois **R**ead, para ver o conteúdo desde o início.
-8. Caminho com mais de um componente (`/home/moreno/doc1`) falha, porque criar diretório está comentado. Use um nome só na raiz: `/doc1`.
-9. O menu de diretórios devolve falha. As cinco funções correspondentes estão comentadas.
+8. Caminho com mais de um componente (`/home/moreno/doc1`) falha, porque criar diretório não foi implementado. Use um nome só na raiz: `/doc1`.
+9. O menu de diretórios devolve falha. As cinco funções correspondentes continuam como no esqueleto, devolvendo `-1`.
 10. **U**mount só funciona com todos os descritores fechados. **S**how file descriptors lista o que ainda está aberto.
 11. Sair com **Q** fecha o que estiver aberto, desmonta e desconecta.
 
@@ -355,7 +355,7 @@ Caminho:
 - vários arquivos na raiz (`/f00`, `/f01`, …) são criados, escritos e lidos;
 - arquivo de 9 blocos de 512 bytes (passa da 8ª entrada do i-node e usa extensão) é lido de volta igual.
 
-As operações de diretório, link e unlink estavam cobertas antes de serem comentadas. Com o código ativo elas devolvem `-1`.
+As operações de diretório, link e unlink ficaram como no esqueleto e devolvem `-1`.
 
 ## Decisões de projeto
 
@@ -376,7 +376,7 @@ As operações de diretório, link e unlink estavam cobertas antes de serem come
 ## Limitações
 
 - Não há `lseek`, truncamento, renomeação nem permissão de acesso. Nada disso aparece na API.
-- `myFSOpenDir`, `myFSReadDir`, `myFSLink`, `myFSUnlink` e `myFSCloseDir` estão comentadas e devolvem `-1`. Não há como criar subdiretório, listar, ligar ou apagar um nome pelo menu.
+- `myFSOpenDir`, `myFSReadDir`, `myFSLink`, `myFSUnlink` e `myFSCloseDir` ficaram como no esqueleto e devolvem `-1`. Não há como criar subdiretório, listar, ligar ou apagar um nome pelo menu.
 - Abrir não cria os diretórios do meio do caminho. O arquivo precisa estar na raiz (`/nome`).
 - Com a tabela de i-nodes cheia, a busca de extensão feita pela base pode ler a área de dados. Isso é limite de `inodeFindFreeInode`, que não conhece o fim da área de i-nodes.
 - Arquivos com extensão de i-node fazem `inodeGetBlockAddr` vazar a memória da extensão. Também é da base.

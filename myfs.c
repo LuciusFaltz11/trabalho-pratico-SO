@@ -1,8 +1,8 @@
 /*
 *  myfs.c - Implementacao do sistema de arquivos MyFS
 *
-*  Autores: SUPER_PROGRAMADORES_C
-*  Projeto: Trabalho Pratico II - Sistemas Operacionais
+*  Autores: Lucius Faltz Lassarote da Silva e Yan Vieira Guimarães 
+*  Projeto: Trabalho Prático - Sistemas Operacionais
 *  Organizacao: Universidade Federal de Juiz de Fora
 *  Departamento: Dep. Ciencia da Computacao
 *
@@ -46,279 +46,305 @@
 #define SB_NFIELDS 12
 
 typedef struct superblock {
-	unsigned int magic;
-	unsigned int blockSize;
+	unsigned int magicNumber;
+	unsigned int blockSizeBytes;
 	unsigned int sectorsPerBlock;
 	unsigned int totalSectors;
-	unsigned int inodeSectors;
+	unsigned int inodeSectorCount;
 	unsigned int totalInodes;
-	unsigned int bitmapStart;
-	unsigned int bitmapSectors;
-	unsigned int dataStart;
-	unsigned int totalBlocks;
-	unsigned int freeBlocks;
-	unsigned int rootInumber;
+	unsigned int bitmapStartSector;
+	unsigned int bitmapSectorCount;
+	unsigned int dataStartSector;
+	unsigned int totalDataBlocks;
+	unsigned int freeDataBlocks;
+	unsigned int rootInodeNumber;
 } Superblock;
 
 typedef struct open_file {
-	int used;
-	unsigned int type;
-	unsigned int inumber;
-	unsigned int cursor;
+	int isOpen;
+	unsigned int fileType;
+	unsigned int inodeNumber;
+	unsigned int currentOffset;
 	Disk *disk;
 } OpenFile;
 
-static Superblock sb;
-static int fsMounted = 0;
-static Disk *fsDisk = NULL;
-static OpenFile opens[MAX_FDS];
-static int fsRegistered = 0;
-static unsigned int inodeHint = 1;
+static Superblock volumeSuperblock;
+static int isFileSystemMounted = 0;
+static Disk *mountedDisk = NULL;
+static OpenFile openFiles[MAX_FDS];
+static int isFileSystemRegistered = 0;
+static unsigned int nextFreeInodeHint = 1;
 
 static unsigned int extSlots(void);
-static int saveSuperblock(Disk *d);
-static int loadSuperblock(Disk *d, Superblock *out);
-static int bitmapSet(Disk *d, unsigned int index, int used);
-static unsigned int allocBlock(Disk *d);
-static int freeBlock(Disk *d, unsigned int sectorAddr);
-static unsigned int allocInode(Disk *d);
-static int chainReaches(Disk *d, Inode *i, unsigned int blockNum);
-static unsigned int blockAddress(Disk *d, Inode *i, unsigned int blockNum);
-static unsigned int countAllocatedBlocks(Disk *d, Inode *i);
-static int ensureBlocks(Disk *d, Inode *i, unsigned int sizeNeeded);
-static int ioBytes(Disk *d, Inode *i, unsigned int offset, char *buf,
-                   unsigned int nbytes, int writing);
-static int releaseInode(Disk *d, unsigned int inumber);
-static int lookupName(Disk *d, unsigned int dirIno, const char *name,
-                      unsigned int *child);
-static int dirInsert(Disk *d, unsigned int dirIno, const char *name,
-                     unsigned int child);
-static unsigned int createObject(Disk *d, unsigned int parent,
-                                 const char *name, unsigned int type);
-static int resolvePath(Disk *d, const char *path, unsigned int finalType,
-                       int create, unsigned int *out);
-static int openCount(unsigned int inumber);
-static OpenFile *fdGet(int fd, unsigned int expectType);
-static int allocFd(Disk *d, unsigned int inumber, unsigned int type);
-static const char *nextComponent(const char *path, char *name);
+static int saveSuperblock(Disk *disk);
+static int loadSuperblock(Disk *disk, Superblock *destination);
+static int bitmapSet(Disk *disk, unsigned int blockIndex, int isOccupied);
+static unsigned int allocBlock(Disk *disk);
+static int freeBlock(Disk *disk, unsigned int firstSectorAddress);
+static unsigned int allocInode(Disk *disk);
+static int chainReaches(Disk *disk, Inode *inode, unsigned int blockIndex);
+static unsigned int blockAddress(Disk *disk, Inode *inode, unsigned int blockIndex);
+static unsigned int countAllocatedBlocks(Disk *disk, Inode *inode);
+static int ensureBlocks(Disk *disk, Inode *inode, unsigned int sizeNeededBytes);
+static int ioBytes(Disk *disk, Inode *inode, unsigned int byteOffset, char *buffer,
+                   unsigned int byteCount, int isWriting);
+static int releaseInode(Disk *disk, unsigned int inodeNumber);
+static int lookupName(Disk *disk, unsigned int directoryInodeNumber, const char *entryName,
+                      unsigned int *childInodeNumber);
+static int dirInsert(Disk *disk, unsigned int directoryInodeNumber, const char *entryName,
+                     unsigned int childInodeNumber);
+static unsigned int createObject(Disk *disk, unsigned int parentInodeNumber,
+                                 const char *entryName, unsigned int fileType);
+static int resolvePath(Disk *disk, const char *path, unsigned int expectedFileType,
+                       int createIfMissing, unsigned int *resolvedInodeNumber);
+static int openCount(unsigned int inodeNumber);
+static OpenFile *fdGet(int fileDescriptor, unsigned int expectedFileType);
+static int allocFd(Disk *disk, unsigned int inodeNumber, unsigned int fileType);
+static const char *nextComponent(const char *path, char *componentName);
 
 /* Quantos enderecos cabem num i-node de extensao.
  * O primeiro i-node guarda  inodeNumBlockAddresses() blocos e, depois,
  * metadados. A implementacao da API usa os demais unsigned int do
  * registro (exceto number e next) quando o i-node e' uma extensao. */
 static unsigned int extSlots(void) {
-	unsigned int inodeBytes = DISK_SECTORDATASIZE / inodeNumInodesPerSector();
-	unsigned int fields = inodeBytes / (unsigned int)sizeof(unsigned int);
-	if (fields < 2) return 0;
-	return fields - 2;
+	unsigned int bytesPerInode = DISK_SECTORDATASIZE / inodeNumInodesPerSector();
+	unsigned int unsignedIntCount = bytesPerInode / (unsigned int)sizeof(unsigned int);
+	if (unsignedIntCount < 2) return 0;
+	return unsignedIntCount - 2;
 }
 
 static unsigned int dirEntrySize(void) {
 	return MYFS_ENTRY_SIZE;
 }
 
-static void packEntry(unsigned char *dst, unsigned int inumber, const char *name) {
-	memset(dst, 0, dirEntrySize());
-	ul2char(inumber, dst);
-	if (name) {
-		size_t n = strlen(name);
-		if (n > MAX_FILENAME_LENGTH) n = MAX_FILENAME_LENGTH;
-		memcpy(dst + sizeof(unsigned int), name, n);
+static void packEntry(unsigned char *destination, unsigned int inodeNumber, const char *entryName) {
+	memset(destination, 0, dirEntrySize());
+	ul2char(inodeNumber, destination);
+	if (entryName) {
+		size_t nameLength = strlen(entryName);
+		if (nameLength > MAX_FILENAME_LENGTH) nameLength = MAX_FILENAME_LENGTH;
+		memcpy(destination + sizeof(unsigned int), entryName, nameLength);
 	}
 }
 
-static void unpackEntry(const unsigned char *src, unsigned int *inumber, char *name) {
-	char2ul((unsigned char *)src, inumber);
-	memcpy(name, src + sizeof(unsigned int), MAX_FILENAME_LENGTH + 1);
-	name[MAX_FILENAME_LENGTH] = '\0';
+static void unpackEntry(const unsigned char *source, unsigned int *inodeNumber, char *entryName) {
+	char2ul((unsigned char *)source, inodeNumber);
+	memcpy(entryName, source + sizeof(unsigned int), MAX_FILENAME_LENGTH + 1);
+	entryName[MAX_FILENAME_LENGTH] = '\0';
 }
 
-static int saveSuperblock(Disk *d) {
-	unsigned char sector[DISK_SECTORDATASIZE];
-	unsigned int fields[SB_NFIELDS];
-	unsigned int i;
+static int saveSuperblock(Disk *disk) {
+	unsigned char sectorBuffer[DISK_SECTORDATASIZE];
+	unsigned int superblockFields[SB_NFIELDS];
+	unsigned int fieldIndex;
 
-	memset(sector, 0, sizeof(sector));
-	fields[SB_MAGIC] = sb.magic;
-	fields[SB_BLOCK_SIZE] = sb.blockSize;
-	fields[SB_SECTORS_PER_BLOCK] = sb.sectorsPerBlock;
-	fields[SB_TOTAL_SECTORS] = sb.totalSectors;
-	fields[SB_INODE_SECTORS] = sb.inodeSectors;
-	fields[SB_TOTAL_INODES] = sb.totalInodes;
-	fields[SB_BITMAP_START] = sb.bitmapStart;
-	fields[SB_BITMAP_SECTORS] = sb.bitmapSectors;
-	fields[SB_DATA_START] = sb.dataStart;
-	fields[SB_TOTAL_BLOCKS] = sb.totalBlocks;
-	fields[SB_FREE_BLOCKS] = sb.freeBlocks;
-	fields[SB_ROOT_INODE] = sb.rootInumber;
+	memset(sectorBuffer, 0, sizeof(sectorBuffer));
+	superblockFields[SB_MAGIC] = volumeSuperblock.magicNumber;
+	superblockFields[SB_BLOCK_SIZE] = volumeSuperblock.blockSizeBytes;
+	superblockFields[SB_SECTORS_PER_BLOCK] = volumeSuperblock.sectorsPerBlock;
+	superblockFields[SB_TOTAL_SECTORS] = volumeSuperblock.totalSectors;
+	superblockFields[SB_INODE_SECTORS] = volumeSuperblock.inodeSectorCount;
+	superblockFields[SB_TOTAL_INODES] = volumeSuperblock.totalInodes;
+	superblockFields[SB_BITMAP_START] = volumeSuperblock.bitmapStartSector;
+	superblockFields[SB_BITMAP_SECTORS] = volumeSuperblock.bitmapSectorCount;
+	superblockFields[SB_DATA_START] = volumeSuperblock.dataStartSector;
+	superblockFields[SB_TOTAL_BLOCKS] = volumeSuperblock.totalDataBlocks;
+	superblockFields[SB_FREE_BLOCKS] = volumeSuperblock.freeDataBlocks;
+	superblockFields[SB_ROOT_INODE] = volumeSuperblock.rootInodeNumber;
 
-	for (i = 0; i < SB_NFIELDS; i++)
-		ul2char(fields[i], sector + i * sizeof(unsigned int));
+	for (fieldIndex = 0; fieldIndex < SB_NFIELDS; fieldIndex++)
+		ul2char(superblockFields[fieldIndex],
+		        sectorBuffer + fieldIndex * sizeof(unsigned int));
 
-	return diskWriteSector(d, 0, sector) < 0 ? -1 : 0;
+	return diskWriteSector(disk, 0, sectorBuffer) < 0 ? -1 : 0;
 }
 
-static int loadSuperblock(Disk *d, Superblock *out) {
-	unsigned char sector[DISK_SECTORDATASIZE];
-	unsigned int fields[SB_NFIELDS];
-	unsigned int i;
+static int loadSuperblock(Disk *disk, Superblock *destination) {
+	unsigned char sectorBuffer[DISK_SECTORDATASIZE];
+	unsigned int superblockFields[SB_NFIELDS];
+	unsigned int fieldIndex;
 
-	if (diskReadSector(d, 0, sector) < 0) return -1;
-	for (i = 0; i < SB_NFIELDS; i++)
-		char2ul(sector + i * sizeof(unsigned int), &fields[i]);
+	if (diskReadSector(disk, 0, sectorBuffer) < 0) return -1;
+	for (fieldIndex = 0; fieldIndex < SB_NFIELDS; fieldIndex++)
+		char2ul(sectorBuffer + fieldIndex * sizeof(unsigned int),
+		        &superblockFields[fieldIndex]);
 
-	out->magic = fields[SB_MAGIC];
-	out->blockSize = fields[SB_BLOCK_SIZE];
-	out->sectorsPerBlock = fields[SB_SECTORS_PER_BLOCK];
-	out->totalSectors = fields[SB_TOTAL_SECTORS];
-	out->inodeSectors = fields[SB_INODE_SECTORS];
-	out->totalInodes = fields[SB_TOTAL_INODES];
-	out->bitmapStart = fields[SB_BITMAP_START];
-	out->bitmapSectors = fields[SB_BITMAP_SECTORS];
-	out->dataStart = fields[SB_DATA_START];
-	out->totalBlocks = fields[SB_TOTAL_BLOCKS];
-	out->freeBlocks = fields[SB_FREE_BLOCKS];
-	out->rootInumber = fields[SB_ROOT_INODE];
+	destination->magicNumber = superblockFields[SB_MAGIC];
+	destination->blockSizeBytes = superblockFields[SB_BLOCK_SIZE];
+	destination->sectorsPerBlock = superblockFields[SB_SECTORS_PER_BLOCK];
+	destination->totalSectors = superblockFields[SB_TOTAL_SECTORS];
+	destination->inodeSectorCount = superblockFields[SB_INODE_SECTORS];
+	destination->totalInodes = superblockFields[SB_TOTAL_INODES];
+	destination->bitmapStartSector = superblockFields[SB_BITMAP_START];
+	destination->bitmapSectorCount = superblockFields[SB_BITMAP_SECTORS];
+	destination->dataStartSector = superblockFields[SB_DATA_START];
+	destination->totalDataBlocks = superblockFields[SB_TOTAL_BLOCKS];
+	destination->freeDataBlocks = superblockFields[SB_FREE_BLOCKS];
+	destination->rootInodeNumber = superblockFields[SB_ROOT_INODE];
 	return 0;
 }
 
-static int superblockSane(Disk *d, const Superblock *s) {
-	unsigned long nsec;
+static int superblockSane(Disk *disk, const Superblock *superblock) {
+	unsigned long sectorCountOnDisk;
 
-	if (!s) return 0;
-	if (s->magic != MYFS_MAGIC) return 0;
-	if (s->blockSize < DISK_SECTORDATASIZE) return 0;
-	if (s->blockSize % DISK_SECTORDATASIZE != 0) return 0;
-	if (s->sectorsPerBlock != s->blockSize / DISK_SECTORDATASIZE) return 0;
-	if (s->sectorsPerBlock == 0 || s->totalBlocks == 0) return 0;
-	if (s->totalInodes == 0 || s->inodeSectors == 0) return 0;
-	if (s->rootInumber == 0 || s->rootInumber > s->totalInodes) return 0;
-	if (s->bitmapSectors == 0 || s->bitmapStart == 0) return 0;
+	if (!superblock) return 0;
+	if (superblock->magicNumber != MYFS_MAGIC) return 0;
+	if (superblock->blockSizeBytes < DISK_SECTORDATASIZE) return 0;
+	if (superblock->blockSizeBytes % DISK_SECTORDATASIZE != 0) return 0;
+	if (superblock->sectorsPerBlock != superblock->blockSizeBytes / DISK_SECTORDATASIZE) return 0;
+	if (superblock->sectorsPerBlock == 0 || superblock->totalDataBlocks == 0) return 0;
+	if (superblock->totalInodes == 0 || superblock->inodeSectorCount == 0) return 0;
+	if (superblock->rootInodeNumber == 0 ||
+	    superblock->rootInodeNumber > superblock->totalInodes) return 0;
+	if (superblock->bitmapSectorCount == 0 || superblock->bitmapStartSector == 0) return 0;
 
-	nsec = diskGetNumSectors(d);
-	if (s->totalSectors == 0 || (unsigned long)s->totalSectors != nsec) return 0;
-	if ((unsigned long)s->bitmapStart + s->bitmapSectors > nsec) return 0;
-	if ((unsigned long)s->dataStart +
-	    (unsigned long)s->totalBlocks * s->sectorsPerBlock > nsec)
+	sectorCountOnDisk = diskGetNumSectors(disk);
+	if (superblock->totalSectors == 0 ||
+	    (unsigned long)superblock->totalSectors != sectorCountOnDisk) return 0;
+	if ((unsigned long)superblock->bitmapStartSector + superblock->bitmapSectorCount >
+	    sectorCountOnDisk) return 0;
+	if ((unsigned long)superblock->dataStartSector +
+	    (unsigned long)superblock->totalDataBlocks * superblock->sectorsPerBlock >
+	    sectorCountOnDisk)
 		return 0;
-	if (s->dataStart < inodeAreaBeginSector() + s->inodeSectors) return 0;
+	if (superblock->dataStartSector <
+	    inodeAreaBeginSector() + superblock->inodeSectorCount) return 0;
 	return 1;
 }
 
 /* Bit 1 = bloco ocupado, bit 0 = bloco livre. O bit 0 e' o menos significativo. */
-static int bitmapSet(Disk *d, unsigned int index, int used) {
-	unsigned char sector[DISK_SECTORDATASIZE];
-	unsigned int byteIndex, bit, sectorOff, boff;
-	unsigned char mask;
+static int bitmapSet(Disk *disk, unsigned int blockIndex, int isOccupied) {
+	unsigned char sectorBuffer[DISK_SECTORDATASIZE];
+	unsigned int bitmapByteIndex, bitIndexInByte, bitmapSectorOffset, offsetInSector;
+	unsigned char bitMask;
 
-	if (index >= sb.totalBlocks) return -1;
-	byteIndex = index / 8;
-	bit = index % 8;
-	sectorOff = byteIndex / DISK_SECTORDATASIZE;
-	boff = byteIndex % DISK_SECTORDATASIZE;
-	if (sectorOff >= sb.bitmapSectors) return -1;
-	if (diskReadSector(d, sb.bitmapStart + sectorOff, sector) < 0) return -1;
+	if (blockIndex >= volumeSuperblock.totalDataBlocks) return -1;
+	bitmapByteIndex = blockIndex / 8;
+	bitIndexInByte = blockIndex % 8;
+	bitmapSectorOffset = bitmapByteIndex / DISK_SECTORDATASIZE;
+	offsetInSector = bitmapByteIndex % DISK_SECTORDATASIZE;
+	if (bitmapSectorOffset >= volumeSuperblock.bitmapSectorCount) return -1;
+	if (diskReadSector(disk, volumeSuperblock.bitmapStartSector + bitmapSectorOffset,
+	                   sectorBuffer) < 0) return -1;
 
-	mask = (unsigned char)(1u << bit);
-	if (used) sector[boff] = (unsigned char)(sector[boff] | mask);
-	else sector[boff] = (unsigned char)(sector[boff] & (unsigned char)~mask);
+	bitMask = (unsigned char)(1u << bitIndexInByte);
+	if (isOccupied)
+		sectorBuffer[offsetInSector] =
+			(unsigned char)(sectorBuffer[offsetInSector] | bitMask);
+	else
+		sectorBuffer[offsetInSector] =
+			(unsigned char)(sectorBuffer[offsetInSector] & (unsigned char)~bitMask);
 
-	return diskWriteSector(d, sb.bitmapStart + sectorOff, sector) < 0 ? -1 : 0;
+	return diskWriteSector(disk, volumeSuperblock.bitmapStartSector + bitmapSectorOffset,
+	                       sectorBuffer) < 0 ? -1 : 0;
 }
 
-static int bitmapIsUsed(Disk *d, unsigned int index, int *used) {
-	unsigned char sector[DISK_SECTORDATASIZE];
-	unsigned int byteIndex, bit, sectorOff, boff;
+static int bitmapIsUsed(Disk *disk, unsigned int blockIndex, int *isOccupied) {
+	unsigned char sectorBuffer[DISK_SECTORDATASIZE];
+	unsigned int bitmapByteIndex, bitIndexInByte, bitmapSectorOffset, offsetInSector;
 
-	if (index >= sb.totalBlocks) return -1;
-	byteIndex = index / 8;
-	bit = index % 8;
-	sectorOff = byteIndex / DISK_SECTORDATASIZE;
-	boff = byteIndex % DISK_SECTORDATASIZE;
-	if (sectorOff >= sb.bitmapSectors) return -1;
-	if (diskReadSector(d, sb.bitmapStart + sectorOff, sector) < 0) return -1;
-	*used = (sector[boff] >> bit) & 1;
+	if (blockIndex >= volumeSuperblock.totalDataBlocks) return -1;
+	bitmapByteIndex = blockIndex / 8;
+	bitIndexInByte = blockIndex % 8;
+	bitmapSectorOffset = bitmapByteIndex / DISK_SECTORDATASIZE;
+	offsetInSector = bitmapByteIndex % DISK_SECTORDATASIZE;
+	if (bitmapSectorOffset >= volumeSuperblock.bitmapSectorCount) return -1;
+	if (diskReadSector(disk, volumeSuperblock.bitmapStartSector + bitmapSectorOffset,
+	                   sectorBuffer) < 0) return -1;
+	*isOccupied = (sectorBuffer[offsetInSector] >> bitIndexInByte) & 1;
 	return 0;
 }
 
-static unsigned int recountFree(Disk *d) {
-	unsigned int i, freeCount = 0;
-	for (i = 0; i < sb.totalBlocks; i++) {
-		int used = 1;
-		if (bitmapIsUsed(d, i, &used) < 0) return sb.freeBlocks;
-		if (!used) freeCount++;
+static unsigned int recountFree(Disk *disk) {
+	unsigned int blockIndex, freeBlockCount = 0;
+	for (blockIndex = 0; blockIndex < volumeSuperblock.totalDataBlocks; blockIndex++) {
+		int isOccupied = 1;
+		if (bitmapIsUsed(disk, blockIndex, &isOccupied) < 0)
+			return volumeSuperblock.freeDataBlocks;
+		if (!isOccupied) freeBlockCount++;
 	}
-	return freeCount;
+	return freeBlockCount;
 }
 
 /* Endereco retornado e' o LBA do primeiro setor do bloco. 0 indica falha:
  * nenhum bloco de dados comeca no setor 0, ocupado pelo superbloco. */
-static unsigned int allocBlock(Disk *d) {
-	unsigned char zeros[DISK_SECTORDATASIZE];
-	unsigned int i, s;
+static unsigned int allocBlock(Disk *disk) {
+	unsigned char zeroedSector[DISK_SECTORDATASIZE];
+	unsigned int blockIndex, sectorIndexInBlock;
 
-	memset(zeros, 0, sizeof(zeros));
-	for (i = 0; i < sb.totalBlocks; i++) {
-		int used = 1;
-		unsigned int addr;
-		if (bitmapIsUsed(d, i, &used) < 0) return 0;
-		if (used) continue;
+	memset(zeroedSector, 0, sizeof(zeroedSector));
+	for (blockIndex = 0; blockIndex < volumeSuperblock.totalDataBlocks; blockIndex++) {
+		int isOccupied = 1;
+		unsigned int blockFirstSector;
+		if (bitmapIsUsed(disk, blockIndex, &isOccupied) < 0) return 0;
+		if (isOccupied) continue;
 
-		addr = sb.dataStart + i * sb.sectorsPerBlock;
-		for (s = 0; s < sb.sectorsPerBlock; s++) {
-			if (diskWriteSector(d, addr + s, zeros) < 0) return 0;
+		blockFirstSector = volumeSuperblock.dataStartSector +
+		                   blockIndex * volumeSuperblock.sectorsPerBlock;
+		for (sectorIndexInBlock = 0;
+		     sectorIndexInBlock < volumeSuperblock.sectorsPerBlock;
+		     sectorIndexInBlock++) {
+			if (diskWriteSector(disk, blockFirstSector + sectorIndexInBlock,
+			                    zeroedSector) < 0) return 0;
 		}
-		if (bitmapSet(d, i, 1) < 0) return 0;
-		if (sb.freeBlocks > 0) sb.freeBlocks--;
-		return addr;
+		if (bitmapSet(disk, blockIndex, 1) < 0) return 0;
+		if (volumeSuperblock.freeDataBlocks > 0) volumeSuperblock.freeDataBlocks--;
+		return blockFirstSector;
 	}
 	return 0;
 }
 
-static int freeBlock(Disk *d, unsigned int sectorAddr) {
-	unsigned int rel, index;
-	int used = 0;
+static int freeBlock(Disk *disk, unsigned int firstSectorAddress) {
+	unsigned int sectorsFromDataArea, blockIndex;
+	int isOccupied = 0;
 
-	if (sectorAddr < sb.dataStart || sb.sectorsPerBlock == 0) return -1;
-	rel = sectorAddr - sb.dataStart;
-	if (rel % sb.sectorsPerBlock != 0) return -1;
-	index = rel / sb.sectorsPerBlock;
-	if (index >= sb.totalBlocks) return -1;
-	if (bitmapIsUsed(d, index, &used) < 0) return -1;
-	if (!used) return 0;
-	if (bitmapSet(d, index, 0) < 0) return -1;
-	sb.freeBlocks++;
+	if (firstSectorAddress < volumeSuperblock.dataStartSector ||
+	    volumeSuperblock.sectorsPerBlock == 0) return -1;
+	sectorsFromDataArea = firstSectorAddress - volumeSuperblock.dataStartSector;
+	if (sectorsFromDataArea % volumeSuperblock.sectorsPerBlock != 0) return -1;
+	blockIndex = sectorsFromDataArea / volumeSuperblock.sectorsPerBlock;
+	if (blockIndex >= volumeSuperblock.totalDataBlocks) return -1;
+	if (bitmapIsUsed(disk, blockIndex, &isOccupied) < 0) return -1;
+	if (!isOccupied) return 0;
+	if (bitmapSet(disk, blockIndex, 0) < 0) return -1;
+	volumeSuperblock.freeDataBlocks++;
 	return 0;
 }
 
-static int initInodeArea(Disk *d) {
-	unsigned int ips = inodeNumInodesPerSector();
-	unsigned int inodeBytes = DISK_SECTORDATASIZE / ips;
-	unsigned int numberOff = inodeBytes - 2 * (unsigned int)sizeof(unsigned int);
-	unsigned int s, k;
-	unsigned char sector[DISK_SECTORDATASIZE];
+static int initInodeArea(Disk *disk) {
+	unsigned int inodesPerSector = inodeNumInodesPerSector();
+	unsigned int bytesPerInode = DISK_SECTORDATASIZE / inodesPerSector;
+	unsigned int inodeNumberFieldOffset =
+		bytesPerInode - 2 * (unsigned int)sizeof(unsigned int);
+	unsigned int inodeSectorIndex, slotInSector;
+	unsigned char sectorBuffer[DISK_SECTORDATASIZE];
 
-	if (ips == 0 || inodeBytes < 2 * sizeof(unsigned int)) return -1;
+	if (inodesPerSector == 0 || bytesPerInode < 2 * sizeof(unsigned int)) return -1;
 
-	for (s = 0; s < sb.inodeSectors; s++) {
-		memset(sector, 0, sizeof(sector));
-		for (k = 0; k < ips; k++) {
-			unsigned int number = s * ips + k + 1;
-			unsigned int offset = k * inodeBytes;
-			ul2char(number, sector + offset + numberOff);
+	for (inodeSectorIndex = 0;
+	     inodeSectorIndex < volumeSuperblock.inodeSectorCount;
+	     inodeSectorIndex++) {
+		memset(sectorBuffer, 0, sizeof(sectorBuffer));
+		for (slotInSector = 0; slotInSector < inodesPerSector; slotInSector++) {
+			unsigned int inodeNumber =
+				inodeSectorIndex * inodesPerSector + slotInSector + 1;
+			unsigned int offsetInSector = slotInSector * bytesPerInode;
+			ul2char(inodeNumber, sectorBuffer + offsetInSector + inodeNumberFieldOffset);
 		}
-		if (diskWriteSector(d, inodeAreaBeginSector() + s, sector) < 0)
+		if (diskWriteSector(disk, inodeAreaBeginSector() + inodeSectorIndex,
+		                    sectorBuffer) < 0)
 			return -1;
 	}
 	return 0;
 }
 
-static int zeroSectors(Disk *d, unsigned int start, unsigned int count) {
-	unsigned char sector[DISK_SECTORDATASIZE];
-	unsigned int i;
-	memset(sector, 0, sizeof(sector));
-	for (i = 0; i < count; i++) {
-		if (diskWriteSector(d, start + i, sector) < 0) return -1;
+static int zeroSectors(Disk *disk, unsigned int firstSector, unsigned int sectorCount) {
+	unsigned char sectorBuffer[DISK_SECTORDATASIZE];
+	unsigned int sectorIndex;
+	memset(sectorBuffer, 0, sizeof(sectorBuffer));
+	for (sectorIndex = 0; sectorIndex < sectorCount; sectorIndex++) {
+		if (diskWriteSector(disk, firstSector + sectorIndex, sectorBuffer) < 0)
+			return -1;
 	}
 	return 0;
 }
@@ -326,922 +352,781 @@ static int zeroSectors(Disk *d, unsigned int start, unsigned int count) {
 /* I-node livre: sem bloco, sem tipo e sem referencias. A API trata
  * como livre qualquer i-node cujo primeiro endereco de bloco seja 0,
  * por isso todo arquivo criado recebe ao menos um bloco. */
-static unsigned int allocInode(Disk *d) {
-	unsigned int start, n, scanned;
+static unsigned int allocInode(Disk *disk) {
+	unsigned int searchStartInode, candidateInodeNumber, inodesAlreadyScanned;
 
-	if (sb.totalInodes == 0) return 0;
-	if (inodeHint < 1 || inodeHint > sb.totalInodes) inodeHint = 1;
+	if (volumeSuperblock.totalInodes == 0) return 0;
+	if (nextFreeInodeHint < 1 || nextFreeInodeHint > volumeSuperblock.totalInodes)
+		nextFreeInodeHint = 1;
 
-	start = inodeHint;
-	for (scanned = 0; scanned < sb.totalInodes; scanned++) {
-		Inode *i;
-		int freeSlot;
-		n = ((start - 1 + scanned) % sb.totalInodes) + 1;
-		i = inodeLoad(n, d);
-		if (!i) return 0;
-		freeSlot = inodeGetBlockAddr(i, 0) == 0 &&
-		           inodeGetFileType(i) == 0 &&
-		           inodeGetRefCount(i) == 0;
-		free(i);
-		if (freeSlot) {
-			inodeHint = (n % sb.totalInodes) + 1;
-			return n;
+	searchStartInode = nextFreeInodeHint;
+	for (inodesAlreadyScanned = 0;
+	     inodesAlreadyScanned < volumeSuperblock.totalInodes;
+	     inodesAlreadyScanned++) {
+		Inode *candidateInode;
+		int inodeIsFree;
+		candidateInodeNumber =
+			((searchStartInode - 1 + inodesAlreadyScanned) %
+			 volumeSuperblock.totalInodes) + 1;
+		candidateInode = inodeLoad(candidateInodeNumber, disk);
+		if (!candidateInode) return 0;
+		inodeIsFree = inodeGetBlockAddr(candidateInode, 0) == 0 &&
+		              inodeGetFileType(candidateInode) == 0 &&
+		              inodeGetRefCount(candidateInode) == 0;
+		free(candidateInode);
+		if (inodeIsFree) {
+			nextFreeInodeHint =
+				(candidateInodeNumber % volumeSuperblock.totalInodes) + 1;
+			return candidateInodeNumber;
 		}
 	}
 	return 0;
 }
 
-static int chainReaches(Disk *d, Inode *i, unsigned int blockNum) {
-	unsigned int direct = inodeNumBlockAddresses();
-	unsigned int slots = extSlots();
-	unsigned int need, next, e;
+static int chainReaches(Disk *disk, Inode *inode, unsigned int blockIndex) {
+	unsigned int directBlockCount = inodeNumBlockAddresses();
+	unsigned int addressesPerExtension = extSlots();
+	unsigned int requiredExtensionIndex, extensionInodeNumber, extensionIndex;
 
-	if (blockNum < direct) return 1;
-	if (slots == 0) return 0;
-	need = (blockNum - direct) / slots;
-	next = inodeGetNextNumber(i);
-	for (e = 0; e <= need; e++) {
-		Inode *ext;
-		if (next == 0) return 0;
-		ext = inodeLoad(next, d);
-		if (!ext) return 0;
-		next = inodeGetNextNumber(ext);
-		free(ext);
+	if (blockIndex < directBlockCount) return 1;
+	if (addressesPerExtension == 0) return 0;
+	requiredExtensionIndex = (blockIndex - directBlockCount) / addressesPerExtension;
+	extensionInodeNumber = inodeGetNextNumber(inode);
+	for (extensionIndex = 0; extensionIndex <= requiredExtensionIndex; extensionIndex++) {
+		Inode *extensionInode;
+		if (extensionInodeNumber == 0) return 0;
+		extensionInode = inodeLoad(extensionInodeNumber, disk);
+		if (!extensionInode) return 0;
+		extensionInodeNumber = inodeGetNextNumber(extensionInode);
+		free(extensionInode);
 	}
 	return 1;
 }
 
-static unsigned int blockAddress(Disk *d, Inode *i, unsigned int blockNum) {
-	if (!i || !chainReaches(d, i, blockNum)) return 0;
-	return inodeGetBlockAddr(i, blockNum);
+static unsigned int blockAddress(Disk *disk, Inode *inode, unsigned int blockIndex) {
+	if (!inode || !chainReaches(disk, inode, blockIndex)) return 0;
+	return inodeGetBlockAddr(inode, blockIndex);
 }
 
-static unsigned int countAllocatedBlocks(Disk *d, Inode *i) {
-	unsigned int direct = inodeNumBlockAddresses();
-	unsigned int n = 0;
-	unsigned int b;
+static unsigned int countAllocatedBlocks(Disk *disk, Inode *inode) {
+	unsigned int directBlockCount = inodeNumBlockAddresses();
+	unsigned int allocatedBlockCount = 0;
+	unsigned int blockIndex;
 
-	for (b = 0; b < direct; b++) {
-		if (inodeGetBlockAddr(i, b) == 0) return n;
-		n++;
+	for (blockIndex = 0; blockIndex < directBlockCount; blockIndex++) {
+		if (inodeGetBlockAddr(inode, blockIndex) == 0) return allocatedBlockCount;
+		allocatedBlockCount++;
 	}
-	while (n <= sb.totalBlocks + direct) {
-		unsigned int addr;
-		if (!chainReaches(d, i, n)) break;
-		addr = inodeGetBlockAddr(i, n);
-		if (addr == 0) break;
-		n++;
+	while (allocatedBlockCount <= volumeSuperblock.totalDataBlocks + directBlockCount) {
+		unsigned int blockFirstSector;
+		if (!chainReaches(disk, inode, allocatedBlockCount)) break;
+		blockFirstSector = inodeGetBlockAddr(inode, allocatedBlockCount);
+		if (blockFirstSector == 0) break;
+		allocatedBlockCount++;
 	}
-	return n;
+	return allocatedBlockCount;
 }
 
-static int ensureBlocks(Disk *d, Inode *i, unsigned int sizeNeeded) {
-	unsigned int need = 1;
-	unsigned int have;
+static int ensureBlocks(Disk *disk, Inode *inode, unsigned int sizeNeededBytes) {
+	unsigned int requiredBlockCount = 1;
+	unsigned int allocatedBlockCount;
 
-	if (sizeNeeded > 0) {
-		need = (sizeNeeded + sb.blockSize - 1) / sb.blockSize;
-		if (need < 1) need = 1;
+	if (sizeNeededBytes > 0) {
+		requiredBlockCount =
+			(sizeNeededBytes + volumeSuperblock.blockSizeBytes - 1) /
+			volumeSuperblock.blockSizeBytes;
+		if (requiredBlockCount < 1) requiredBlockCount = 1;
 	}
-	have = countAllocatedBlocks(d, i);
-	while (have < need) {
-		unsigned int addr = allocBlock(d);
-		if (addr == 0) return -1;
-		if (inodeAddBlock(i, addr) != 0) {
-			freeBlock(d, addr);
+	allocatedBlockCount = countAllocatedBlocks(disk, inode);
+	while (allocatedBlockCount < requiredBlockCount) {
+		unsigned int newBlockFirstSector = allocBlock(disk);
+		if (newBlockFirstSector == 0) return -1;
+		if (inodeAddBlock(inode, newBlockFirstSector) != 0) {
+			freeBlock(disk, newBlockFirstSector);
 			return -1;
 		}
-		have++;
+		allocatedBlockCount++;
 	}
 	return 0;
 }
 
-static int ioBytes(Disk *d, Inode *i, unsigned int offset, char *buf,
-                   unsigned int nbytes, int writing) {
-	unsigned int done = 0;
+static int ioBytes(Disk *disk, Inode *inode, unsigned int byteOffset, char *buffer,
+                   unsigned int byteCount, int isWriting) {
+	unsigned int bytesTransferred = 0;
 
-	if (nbytes == 0) return 0;
-	if (!buf) return -1;
-	if (nbytes > 0x7fffffffu) return -1;
+	if (byteCount == 0) return 0;
+	if (!buffer) return -1;
+	if (byteCount > 0x7fffffffu) return -1;
 
-	while (done < nbytes) {
-		unsigned int pos = offset + done;
-		unsigned int blockIndex, blockOff, sec, soff, chunk, addr;
-		unsigned char sector[DISK_SECTORDATASIZE];
+	while (bytesTransferred < byteCount) {
+		unsigned int currentPosition = byteOffset + bytesTransferred;
+		unsigned int blockIndex, offsetInsideBlock, sectorIndexInBlock;
+		unsigned int offsetInsideSector, bytesInSector, blockFirstSector;
+		unsigned char sectorBuffer[DISK_SECTORDATASIZE];
 
-		if (pos < offset) return -1;
-		blockIndex = pos / sb.blockSize;
-		blockOff = pos % sb.blockSize;
-		addr = blockAddress(d, i, blockIndex);
-		if (addr == 0) return -1;
+		if (currentPosition < byteOffset) return -1;
+		blockIndex = currentPosition / volumeSuperblock.blockSizeBytes;
+		offsetInsideBlock = currentPosition % volumeSuperblock.blockSizeBytes;
+		blockFirstSector = blockAddress(disk, inode, blockIndex);
+		if (blockFirstSector == 0) return -1;
 
-		sec = blockOff / DISK_SECTORDATASIZE;
-		soff = blockOff % DISK_SECTORDATASIZE;
-		if (sec >= sb.sectorsPerBlock) return -1;
-		if (diskReadSector(d, addr + sec, sector) < 0) return -1;
+		sectorIndexInBlock = offsetInsideBlock / DISK_SECTORDATASIZE;
+		offsetInsideSector = offsetInsideBlock % DISK_SECTORDATASIZE;
+		if (sectorIndexInBlock >= volumeSuperblock.sectorsPerBlock) return -1;
+		if (diskReadSector(disk, blockFirstSector + sectorIndexInBlock,
+		                   sectorBuffer) < 0) return -1;
 
-		chunk = DISK_SECTORDATASIZE - soff;
-		if (chunk > nbytes - done) chunk = nbytes - done;
+		bytesInSector = DISK_SECTORDATASIZE - offsetInsideSector;
+		if (bytesInSector > byteCount - bytesTransferred)
+			bytesInSector = byteCount - bytesTransferred;
 
-		if (writing) {
-			memcpy(sector + soff, buf + done, chunk);
-			if (diskWriteSector(d, addr + sec, sector) < 0) return -1;
+		if (isWriting) {
+			memcpy(sectorBuffer + offsetInsideSector,
+			       buffer + bytesTransferred, bytesInSector);
+			if (diskWriteSector(disk, blockFirstSector + sectorIndexInBlock,
+			                    sectorBuffer) < 0) return -1;
 		} else {
-			memcpy(buf + done, sector + soff, chunk);
+			memcpy(buffer + bytesTransferred,
+			       sectorBuffer + offsetInsideSector, bytesInSector);
 		}
-		done += chunk;
+		bytesTransferred += bytesInSector;
 	}
-	return (int)done;
+	return (int)bytesTransferred;
 }
 
-static int writeBytes(Disk *d, Inode *i, unsigned int offset,
-                      const char *buf, unsigned int nbytes) {
-	unsigned int end, oldSize;
-	int n;
+static int writeBytes(Disk *disk, Inode *inode, unsigned int byteOffset,
+                      const char *buffer, unsigned int byteCount) {
+	unsigned int endOffset, previousSizeBytes;
+	int bytesWritten;
 
-	if (nbytes == 0) return 0;
-	if (!buf) return -1;
-	if (offset > 0xffffffffu - nbytes) return -1;
-	end = offset + nbytes;
-	oldSize = inodeGetFileSize(i);
-	if (ensureBlocks(d, i, end > oldSize ? end : oldSize) < 0) return -1;
+	if (byteCount == 0) return 0;
+	if (!buffer) return -1;
+	if (byteOffset > 0xffffffffu - byteCount) return -1;
+	endOffset = byteOffset + byteCount;
+	previousSizeBytes = inodeGetFileSize(inode);
+	if (ensureBlocks(disk, inode,
+	                 endOffset > previousSizeBytes ? endOffset : previousSizeBytes) < 0)
+		return -1;
 
-	if (offset > oldSize) {
-		unsigned int gap = offset - oldSize;
-		unsigned int zoff = oldSize;
-		unsigned char zeros[DISK_SECTORDATASIZE];
-		memset(zeros, 0, sizeof(zeros));
-		while (gap > 0) {
-			unsigned int chunk = gap > DISK_SECTORDATASIZE ? DISK_SECTORDATASIZE : gap;
-			if (ioBytes(d, i, zoff, (char *)zeros, chunk, 1) < 0) return -1;
-			zoff += chunk;
-			gap -= chunk;
+	if (byteOffset > previousSizeBytes) {
+		unsigned int gapByteCount = byteOffset - previousSizeBytes;
+		unsigned int zeroFillOffset = previousSizeBytes;
+		unsigned char zeroedSector[DISK_SECTORDATASIZE];
+		memset(zeroedSector, 0, sizeof(zeroedSector));
+		while (gapByteCount > 0) {
+			unsigned int bytesToWrite =
+				gapByteCount > DISK_SECTORDATASIZE ? DISK_SECTORDATASIZE : gapByteCount;
+			if (ioBytes(disk, inode, zeroFillOffset,
+			            (char *)zeroedSector, bytesToWrite, 1) < 0) return -1;
+			zeroFillOffset += bytesToWrite;
+			gapByteCount -= bytesToWrite;
 		}
 	}
 
-	n = ioBytes(d, i, offset, (char *)buf, nbytes, 1);
-	if (n < 0) return -1;
-	if (end > inodeGetFileSize(i)) {
-		inodeSetFileSize(i, end);
-		if (inodeSave(i) < 0) return -1;
+	bytesWritten = ioBytes(disk, inode, byteOffset, (char *)buffer, byteCount, 1);
+	if (bytesWritten < 0) return -1;
+	if (endOffset > inodeGetFileSize(inode)) {
+		inodeSetFileSize(inode, endOffset);
+		if (inodeSave(inode) < 0) return -1;
 	}
-	return n;
+	return bytesWritten;
 }
 
-static int readBytes(Disk *d, Inode *i, unsigned int offset,
-                     char *buf, unsigned int nbytes) {
-	unsigned int size = inodeGetFileSize(i);
-	if (nbytes == 0) return 0;
-	if (!buf) return -1;
-	if (offset >= size) return 0;
-	if (offset > 0xffffffffu - nbytes || offset + nbytes > size)
-		nbytes = size - offset;
-	return ioBytes(d, i, offset, buf, nbytes, 0);
+static int readBytes(Disk *disk, Inode *inode, unsigned int byteOffset,
+                     char *buffer, unsigned int byteCount) {
+	unsigned int fileSizeBytes = inodeGetFileSize(inode);
+	if (byteCount == 0) return 0;
+	if (!buffer) return -1;
+	if (byteOffset >= fileSizeBytes) return 0;
+	if (byteOffset > 0xffffffffu - byteCount || byteOffset + byteCount > fileSizeBytes)
+		byteCount = fileSizeBytes - byteOffset;
+	return ioBytes(disk, inode, byteOffset, buffer, byteCount, 0);
 }
 
-static int releaseInode(Disk *d, unsigned int inumber) {
-	Inode *i;
-	unsigned int n, b;
+static int releaseInode(Disk *disk, unsigned int inodeNumber) {
+	Inode *inode;
+	unsigned int allocatedBlockCount, blockIndex;
 
-	if (inumber == sb.rootInumber) return -1;
-	i = inodeLoad(inumber, d);
-	if (!i) return -1;
-	n = countAllocatedBlocks(d, i);
-	for (b = 0; b < n; b++) {
-		unsigned int addr = blockAddress(d, i, b);
-		if (addr) freeBlock(d, addr);
+	if (inodeNumber == volumeSuperblock.rootInodeNumber) return -1;
+	inode = inodeLoad(inodeNumber, disk);
+	if (!inode) return -1;
+	allocatedBlockCount = countAllocatedBlocks(disk, inode);
+	for (blockIndex = 0; blockIndex < allocatedBlockCount; blockIndex++) {
+		unsigned int blockFirstSector = blockAddress(disk, inode, blockIndex);
+		if (blockFirstSector) freeBlock(disk, blockFirstSector);
 	}
-	if (inodeClear(i) != 0) {
-		free(i);
+	if (inodeClear(inode) != 0) {
+		free(inode);
 		return -1;
 	}
-	free(i);
+	free(inode);
 	return 0;
 }
 
-static int lookupName(Disk *d, unsigned int dirIno, const char *name,
-                      unsigned int *child) {
-	Inode *dir;
-	unsigned int size, es, off;
+static int lookupName(Disk *disk, unsigned int directoryInodeNumber, const char *entryName,
+                      unsigned int *childInodeNumber) {
+	Inode *directoryInode;
+	unsigned int directorySizeBytes, entrySize, entryOffset;
 
-	dir = inodeLoad(dirIno, d);
-	if (!dir) return -1;
-	if (inodeGetFileType(dir) != FILETYPE_DIR) {
-		free(dir);
+	directoryInode = inodeLoad(directoryInodeNumber, disk);
+	if (!directoryInode) return -1;
+	if (inodeGetFileType(directoryInode) != FILETYPE_DIR) {
+		free(directoryInode);
 		return -1;
 	}
-	size = inodeGetFileSize(dir);
-	es = dirEntrySize();
-	for (off = 0; off + es <= size; off += es) {
-		unsigned char raw[MYFS_ENTRY_SIZE];
-		unsigned int ino;
-		char ename[MAX_FILENAME_LENGTH + 1];
-		if (ioBytes(d, dir, off, (char *)raw, es, 0) != (int)es) {
-			free(dir);
+	directorySizeBytes = inodeGetFileSize(directoryInode);
+	entrySize = dirEntrySize();
+	for (entryOffset = 0;
+	     entryOffset + entrySize <= directorySizeBytes;
+	     entryOffset += entrySize) {
+		unsigned char entryBytes[MYFS_ENTRY_SIZE];
+		unsigned int entryInodeNumber;
+		char storedEntryName[MAX_FILENAME_LENGTH + 1];
+		if (ioBytes(disk, directoryInode, entryOffset,
+		            (char *)entryBytes, entrySize, 0) != (int)entrySize) {
+			free(directoryInode);
 			return -1;
 		}
-		unpackEntry(raw, &ino, ename);
-		if (ino != 0 && strcmp(ename, name) == 0) {
-			*child = ino;
-			free(dir);
+		unpackEntry(entryBytes, &entryInodeNumber, storedEntryName);
+		if (entryInodeNumber != 0 && strcmp(storedEntryName, entryName) == 0) {
+			*childInodeNumber = entryInodeNumber;
+			free(directoryInode);
 			return 1;
 		}
 	}
-	free(dir);
+	free(directoryInode);
 	return 0;
 }
 
-static int dirInsert(Disk *d, unsigned int dirIno, const char *name,
-                     unsigned int child) {
-	Inode *dir;
-	unsigned int size, es, off, hole;
-	int haveHole = 0;
-	unsigned char raw[MYFS_ENTRY_SIZE];
-	int rc;
+static int dirInsert(Disk *disk, unsigned int directoryInodeNumber, const char *entryName,
+                     unsigned int childInodeNumber) {
+	Inode *directoryInode;
+	unsigned int directorySizeBytes, entrySize, entryOffset, freeEntryOffset;
+	int foundFreeEntry = 0;
+	unsigned char entryBytes[MYFS_ENTRY_SIZE];
+	int insertResult;
 
-	if (!name || name[0] == '\0' || strlen(name) > MAX_FILENAME_LENGTH)
+	if (!entryName || entryName[0] == '\0' || strlen(entryName) > MAX_FILENAME_LENGTH)
 		return -1;
-	if (strchr(name, '/') != NULL) return -1;
-	dir = inodeLoad(dirIno, d);
-	if (!dir) return -1;
-	if (inodeGetFileType(dir) != FILETYPE_DIR) {
-		free(dir);
+	if (strchr(entryName, '/') != NULL) return -1;
+	directoryInode = inodeLoad(directoryInodeNumber, disk);
+	if (!directoryInode) return -1;
+	if (inodeGetFileType(directoryInode) != FILETYPE_DIR) {
+		free(directoryInode);
 		return -1;
 	}
 
-	size = inodeGetFileSize(dir);
-	es = dirEntrySize();
-	hole = 0;
-	for (off = 0; off + es <= size; off += es) {
-		unsigned int ino;
-		char ename[MAX_FILENAME_LENGTH + 1];
-		if (ioBytes(d, dir, off, (char *)raw, es, 0) != (int)es) {
-			free(dir);
+	directorySizeBytes = inodeGetFileSize(directoryInode);
+	entrySize = dirEntrySize();
+	freeEntryOffset = 0;
+	for (entryOffset = 0;
+	     entryOffset + entrySize <= directorySizeBytes;
+	     entryOffset += entrySize) {
+		unsigned int entryInodeNumber;
+		char storedEntryName[MAX_FILENAME_LENGTH + 1];
+		if (ioBytes(disk, directoryInode, entryOffset,
+		            (char *)entryBytes, entrySize, 0) != (int)entrySize) {
+			free(directoryInode);
 			return -1;
 		}
-		unpackEntry(raw, &ino, ename);
-		if (ino == 0 && !haveHole) {
-			haveHole = 1;
-			hole = off;
-		} else if (ino != 0 && strcmp(ename, name) == 0) {
-			free(dir);
+		unpackEntry(entryBytes, &entryInodeNumber, storedEntryName);
+		if (entryInodeNumber == 0 && !foundFreeEntry) {
+			foundFreeEntry = 1;
+			freeEntryOffset = entryOffset;
+		} else if (entryInodeNumber != 0 && strcmp(storedEntryName, entryName) == 0) {
+			free(directoryInode);
 			return -1;
 		}
 	}
 
-	packEntry(raw, child, name);
-	if (haveHole)
-		rc = ioBytes(d, dir, hole, (char *)raw, es, 1) == (int)es ? 0 : -1;
+	packEntry(entryBytes, childInodeNumber, entryName);
+	if (foundFreeEntry)
+		insertResult = ioBytes(disk, directoryInode, freeEntryOffset,
+		                       (char *)entryBytes, entrySize, 1) == (int)entrySize ? 0 : -1;
 	else
-		rc = writeBytes(d, dir, size, (const char *)raw, es) == (int)es ? 0 : -1;
+		insertResult = writeBytes(disk, directoryInode, directorySizeBytes,
+		                          (const char *)entryBytes, entrySize) == (int)entrySize ? 0 : -1;
 
-	free(dir);
-	return rc;
+	free(directoryInode);
+	return insertResult;
 }
 
-static unsigned int createObject(Disk *d, unsigned int parent,
-                                 const char *name, unsigned int type) {
-	unsigned int ino, addr;
-	Inode *i;
+static unsigned int createObject(Disk *disk, unsigned int parentInodeNumber,
+                                 const char *entryName, unsigned int fileType) {
+	unsigned int newInodeNumber, blockFirstSector;
+	Inode *inode;
 
-	if (!name || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
-	ino = allocInode(d);
-	if (ino == 0) return 0;
-	i = inodeLoad(ino, d);
-	if (!i) return 0;
+	if (!entryName || strcmp(entryName, ".") == 0 || strcmp(entryName, "..") == 0)
+		return 0;
+	newInodeNumber = allocInode(disk);
+	if (newInodeNumber == 0) return 0;
+	inode = inodeLoad(newInodeNumber, disk);
+	if (!inode) return 0;
 
-	addr = allocBlock(d);
-	if (addr == 0) {
-		free(i);
+	blockFirstSector = allocBlock(disk);
+	if (blockFirstSector == 0) {
+		free(inode);
 		return 0;
 	}
-	inodeSetFileType(i, type);
-	inodeSetFileSize(i, 0);
-	inodeSetRefCount(i, 1);
-	inodeSetOwner(i, 0);
-	inodeSetGroupOwner(i, parent);
-	inodeSetPermission(i, 0777);
-	if (inodeAddBlock(i, addr) != 0) {
-		freeBlock(d, addr);
-		free(i);
+	inodeSetFileType(inode, fileType);
+	inodeSetFileSize(inode, 0);
+	inodeSetRefCount(inode, 1);
+	inodeSetOwner(inode, 0);
+	inodeSetGroupOwner(inode, parentInodeNumber);
+	inodeSetPermission(inode, 0777);
+	if (inodeAddBlock(inode, blockFirstSector) != 0) {
+		freeBlock(disk, blockFirstSector);
+		free(inode);
 		return 0;
 	}
-	free(i);
+	free(inode);
 
-	if (dirInsert(d, parent, name, ino) != 0) {
-		releaseInode(d, ino);
+	if (dirInsert(disk, parentInodeNumber, entryName, newInodeNumber) != 0) {
+		releaseInode(disk, newInodeNumber);
 		return 0;
 	}
-	return ino;
+	return newInodeNumber;
 }
 
-static const char *nextComponent(const char *path, char *name) {
-	unsigned int n = 0;
-	while (*path == '/') path++;
-	if (*path == '\0') {
-		name[0] = '\0';
-		return path;
+static const char *nextComponent(const char *path, char *componentName) {
+	const char *pathCursor = path;
+	unsigned int componentLength = 0;
+	while (*pathCursor == '/') pathCursor++;
+	if (*pathCursor == '\0') {
+		componentName[0] = '\0';
+		return pathCursor;
 	}
-	while (*path && *path != '/') {
-		if (n >= MAX_FILENAME_LENGTH) return NULL;
-		name[n++] = *path++;
+	while (*pathCursor && *pathCursor != '/') {
+		if (componentLength >= MAX_FILENAME_LENGTH) return NULL;
+		componentName[componentLength++] = *pathCursor++;
 	}
-	name[n] = '\0';
-	return path;
+	componentName[componentLength] = '\0';
+	return pathCursor;
 }
 
-static int objectType(Disk *d, unsigned int inumber, unsigned int *type) {
-	Inode *i = inodeLoad(inumber, d);
-	if (!i) return -1;
-	*type = inodeGetFileType(i);
-	free(i);
+static int objectType(Disk *disk, unsigned int inodeNumber, unsigned int *fileType) {
+	Inode *inode = inodeLoad(inodeNumber, disk);
+	if (!inode) return -1;
+	*fileType = inodeGetFileType(inode);
+	free(inode);
 	return 0;
 }
 
-static int resolvePath(Disk *d, const char *path, unsigned int finalType,
-                       int create, unsigned int *out) {
-	unsigned int current;
-	const char *p;
-	char name[MAX_FILENAME_LENGTH + 1];
+static int resolvePath(Disk *disk, const char *path, unsigned int expectedFileType,
+                       int createIfMissing, unsigned int *resolvedInodeNumber) {
+	unsigned int currentInodeNumber;
+	const char *pathCursor;
+	char componentName[MAX_FILENAME_LENGTH + 1];
 
-	if (!path || path[0] == '\0' || !out) return -1;
-	current = sb.rootInumber;
-	p = path;
+	if (!path || path[0] == '\0' || !resolvedInodeNumber) return -1;
+	currentInodeNumber = volumeSuperblock.rootInodeNumber;
+	pathCursor = path;
 
-	p = nextComponent(p, name);
-	if (!p) return -1;
-	if (name[0] == '\0') {
-		if (finalType == FILETYPE_REGULAR) return -1;
-		*out = current;
+	pathCursor = nextComponent(pathCursor, componentName);
+	if (!pathCursor) return -1;
+	if (componentName[0] == '\0') {
+		if (expectedFileType == FILETYPE_REGULAR) return -1;
+		*resolvedInodeNumber = currentInodeNumber;
 		return 0;
 	}
 
 	for (;;) {
-		char upcoming[MAX_FILENAME_LENGTH + 1];
-		const char *rest;
-		int isLast;
-		unsigned int child = 0;
-		unsigned int type = 0;
-		int found;
+		char nextComponentName[MAX_FILENAME_LENGTH + 1];
+		const char *remainder;
+		int isFinalComponent;
+		unsigned int childInodeNumber = 0;
+		unsigned int componentFileType = 0;
+		int componentWasFound;
 
-		rest = nextComponent(p, upcoming);
-		if (!rest) return -1;
-		isLast = upcoming[0] == '\0';
+		remainder = nextComponent(pathCursor, nextComponentName);
+		if (!remainder) return -1;
+		isFinalComponent = nextComponentName[0] == '\0';
 		/* Barra no final so faz sentido para diretorio (/docs/). */
-		if (isLast && *p == '/' && finalType != FILETYPE_DIR) return -1;
+		if (isFinalComponent && *pathCursor == '/' &&
+		    expectedFileType != FILETYPE_DIR) return -1;
 
-		if (strcmp(name, ".") == 0) {
-			if (objectType(d, current, &type) < 0) return -1;
-			if (isLast) {
-				if (type != finalType) return -1;
-				*out = current;
+		if (strcmp(componentName, ".") == 0) {
+			if (objectType(disk, currentInodeNumber, &componentFileType) < 0) return -1;
+			if (isFinalComponent) {
+				if (componentFileType != expectedFileType) return -1;
+				*resolvedInodeNumber = currentInodeNumber;
 				return 0;
 			}
-		} else if (strcmp(name, "..") == 0) {
-			Inode *cur = inodeLoad(current, d);
-			unsigned int parent;
-			if (!cur) return -1;
-			parent = inodeGetGroupOwner(cur);
-			free(cur);
-			if (parent == 0 || parent > sb.totalInodes)
-				parent = sb.rootInumber;
-			current = parent;
-			if (isLast) {
-				if (objectType(d, current, &type) < 0) return -1;
-				if (type != finalType) return -1;
-				*out = current;
+		} else if (strcmp(componentName, "..") == 0) {
+			Inode *currentInode = inodeLoad(currentInodeNumber, disk);
+			unsigned int parentInodeNumber;
+			if (!currentInode) return -1;
+			parentInodeNumber = inodeGetGroupOwner(currentInode);
+			free(currentInode);
+			if (parentInodeNumber == 0 ||
+			    parentInodeNumber > volumeSuperblock.totalInodes)
+				parentInodeNumber = volumeSuperblock.rootInodeNumber;
+			currentInodeNumber = parentInodeNumber;
+			if (isFinalComponent) {
+				if (objectType(disk, currentInodeNumber, &componentFileType) < 0)
+					return -1;
+				if (componentFileType != expectedFileType) return -1;
+				*resolvedInodeNumber = currentInodeNumber;
 				return 0;
 			}
 		} else {
-			found = lookupName(d, current, name, &child);
-			if (found < 0) return -1;
-			if (!found) {
-				if (!isLast || !create || finalType == 0) return -1;
-				child = createObject(d, current, name, finalType);
-				if (child == 0) return -1;
-				*out = child;
+			componentWasFound = lookupName(disk, currentInodeNumber,
+			                               componentName, &childInodeNumber);
+			if (componentWasFound < 0) return -1;
+			if (!componentWasFound) {
+				if (!isFinalComponent || !createIfMissing || expectedFileType == 0)
+					return -1;
+				childInodeNumber = createObject(disk, currentInodeNumber,
+				                                componentName, expectedFileType);
+				if (childInodeNumber == 0) return -1;
+				*resolvedInodeNumber = childInodeNumber;
 				return 0;
 			}
-			if (objectType(d, child, &type) < 0) return -1;
-			if (!isLast) {
-				if (type != FILETYPE_DIR) return -1;
-				current = child;
+			if (objectType(disk, childInodeNumber, &componentFileType) < 0) return -1;
+			if (!isFinalComponent) {
+				if (componentFileType != FILETYPE_DIR) return -1;
+				currentInodeNumber = childInodeNumber;
 			} else {
-				if (type != finalType) return -1;
-				*out = child;
+				if (componentFileType != expectedFileType) return -1;
+				*resolvedInodeNumber = childInodeNumber;
 				return 0;
 			}
 		}
 
-		if (isLast) {
-			*out = current;
+		if (isFinalComponent) {
+			*resolvedInodeNumber = currentInodeNumber;
 			return 0;
 		}
-		memcpy(name, upcoming, sizeof(name));
-		p = rest;
+		memcpy(componentName, nextComponentName, sizeof(componentName));
+		pathCursor = remainder;
 	}
 }
 
-static int openCount(unsigned int inumber) {
-	int i, c = 0;
-	for (i = 0; i < MAX_FDS; i++) {
-		if (opens[i].used && opens[i].inumber == inumber &&
-		    opens[i].disk == fsDisk)
-			c++;
+static int openCount(unsigned int inodeNumber) {
+	int descriptorIndex, matchingOpenCount = 0;
+	for (descriptorIndex = 0; descriptorIndex < MAX_FDS; descriptorIndex++) {
+		if (openFiles[descriptorIndex].isOpen &&
+		    openFiles[descriptorIndex].inodeNumber == inodeNumber &&
+		    openFiles[descriptorIndex].disk == mountedDisk)
+			matchingOpenCount++;
 	}
-	return c;
+	return matchingOpenCount;
 }
 
-static OpenFile *fdGet(int fd, unsigned int expectType) {
-	OpenFile *f;
-	if (!fsMounted) return NULL;
-	if (fd < 1 || fd > MAX_FDS) return NULL;
-	f = &opens[fd - 1];
-	if (!f->used || f->disk != fsDisk) return NULL;
-	if (expectType && f->type != expectType) return NULL;
-	return f;
+static OpenFile *fdGet(int fileDescriptor, unsigned int expectedFileType) {
+	OpenFile *openFile;
+	if (!isFileSystemMounted) return NULL;
+	if (fileDescriptor < 1 || fileDescriptor > MAX_FDS) return NULL;
+	openFile = &openFiles[fileDescriptor - 1];
+	if (!openFile->isOpen || openFile->disk != mountedDisk) return NULL;
+	if (expectedFileType && openFile->fileType != expectedFileType) return NULL;
+	return openFile;
 }
 
-static int allocFd(Disk *d, unsigned int inumber, unsigned int type) {
-	int i;
-	for (i = 0; i < MAX_FDS; i++) {
-		if (!opens[i].used) {
-			opens[i].used = 1;
-			opens[i].type = type;
-			opens[i].inumber = inumber;
-			opens[i].cursor = 0;
-			opens[i].disk = d;
-			return i + 1;
+static int allocFd(Disk *disk, unsigned int inodeNumber, unsigned int fileType) {
+	int descriptorIndex;
+	for (descriptorIndex = 0; descriptorIndex < MAX_FDS; descriptorIndex++) {
+		if (!openFiles[descriptorIndex].isOpen) {
+			openFiles[descriptorIndex].isOpen = 1;
+			openFiles[descriptorIndex].fileType = fileType;
+			openFiles[descriptorIndex].inodeNumber = inodeNumber;
+			openFiles[descriptorIndex].currentOffset = 0;
+			openFiles[descriptorIndex].disk = disk;
+			return descriptorIndex + 1;
 		}
 	}
 	return -1;
 }
 
-static int closeCommon(int fd, unsigned int type) {
-	OpenFile *f;
-	unsigned int inumber;
-	Disk *d;
-	Inode *i;
-	unsigned int refs;
+static int closeCommon(int fileDescriptor, unsigned int fileType) {
+	OpenFile *openFile;
+	unsigned int inodeNumber;
+	Disk *disk;
+	Inode *inode;
+	unsigned int referenceCount;
 
-	f = fdGet(fd, type);
-	if (!f) return -1;
-	inumber = f->inumber;
-	d = f->disk;
-	f->used = 0;
+	openFile = fdGet(fileDescriptor, fileType);
+	if (!openFile) return -1;
+	inodeNumber = openFile->inodeNumber;
+	disk = openFile->disk;
+	openFile->isOpen = 0;
 
-	i = inodeLoad(inumber, d);
-	if (!i) return 0;
-	refs = inodeGetRefCount(i);
-	free(i);
-	if (refs == 0 && openCount(inumber) == 0)
-		releaseInode(d, inumber);
+	inode = inodeLoad(inodeNumber, disk);
+	if (!inode) return 0;
+	referenceCount = inodeGetRefCount(inode);
+	free(inode);
+	if (referenceCount == 0 && openCount(inodeNumber) == 0)
+		releaseInode(disk, inodeNumber);
 	return 0;
 }
 
-static int computeLayout(unsigned int totalSectors, unsigned int blockSize,
-                         Superblock *out) {
-	unsigned int spb, ips, inodeSectors;
+static int computeLayout(unsigned int totalSectors, unsigned int blockSizeBytes,
+                         Superblock *layout) {
+	unsigned int sectorsPerBlock, inodesPerSector, inodeSectorCount;
 
-	if (blockSize < DISK_SECTORDATASIZE ||
-	    blockSize % DISK_SECTORDATASIZE != 0)
+	if (blockSizeBytes < DISK_SECTORDATASIZE ||
+	    blockSizeBytes % DISK_SECTORDATASIZE != 0)
 		return -1;
-	spb = blockSize / DISK_SECTORDATASIZE;
-	ips = inodeNumInodesPerSector();
-	if (spb == 0 || ips == 0 || totalSectors < 4) return -1;
+	sectorsPerBlock = blockSizeBytes / DISK_SECTORDATASIZE;
+	inodesPerSector = inodeNumInodesPerSector();
+	if (sectorsPerBlock == 0 || inodesPerSector == 0 || totalSectors < 4) return -1;
 
-	inodeSectors = totalSectors / 8;
-	if (inodeSectors < 1) inodeSectors = 1;
+	inodeSectorCount = totalSectors / 8;
+	if (inodeSectorCount < 1) inodeSectorCount = 1;
 
 	while (1) {
-		unsigned int meta = 2 + inodeSectors;
-		unsigned int remain;
-		unsigned int bitmapSectors;
+		unsigned int sectorsBeforeBitmap = 2 + inodeSectorCount;
+		unsigned int sectorsAfterInodes;
+		unsigned int bitmapSectorCount;
 
-		if (meta >= totalSectors) {
-			if (inodeSectors == 1) return -1;
-			inodeSectors--;
+		if (sectorsBeforeBitmap >= totalSectors) {
+			if (inodeSectorCount == 1) return -1;
+			inodeSectorCount--;
 			continue;
 		}
-		remain = totalSectors - meta;
-		for (bitmapSectors = 1; bitmapSectors < remain; bitmapSectors++) {
-			unsigned int dataSectors = remain - bitmapSectors;
-			unsigned int blocks = dataSectors / spb;
-			unsigned int needBytes, needSectors;
+		sectorsAfterInodes = totalSectors - sectorsBeforeBitmap;
+		for (bitmapSectorCount = 1;
+		     bitmapSectorCount < sectorsAfterInodes;
+		     bitmapSectorCount++) {
+			unsigned int dataSectorCount = sectorsAfterInodes - bitmapSectorCount;
+			unsigned int dataBlockCount = dataSectorCount / sectorsPerBlock;
+			unsigned int bitmapByteCount, bitmapSectorsNeeded;
 
-			if (blocks < 1) break;
-			needBytes = (blocks + 7) / 8;
-			needSectors = (needBytes + DISK_SECTORDATASIZE - 1) / DISK_SECTORDATASIZE;
-			if (needSectors <= bitmapSectors) {
-				bitmapSectors = needSectors;
-				dataSectors = remain - bitmapSectors;
-				blocks = dataSectors / spb;
-				if (blocks < 1) break;
-				needBytes = (blocks + 7) / 8;
-				needSectors = (needBytes + DISK_SECTORDATASIZE - 1) / DISK_SECTORDATASIZE;
-				if (needSectors > bitmapSectors) break;
+			if (dataBlockCount < 1) break;
+			bitmapByteCount = (dataBlockCount + 7) / 8;
+			bitmapSectorsNeeded =
+				(bitmapByteCount + DISK_SECTORDATASIZE - 1) / DISK_SECTORDATASIZE;
+			if (bitmapSectorsNeeded <= bitmapSectorCount) {
+				bitmapSectorCount = bitmapSectorsNeeded;
+				dataSectorCount = sectorsAfterInodes - bitmapSectorCount;
+				dataBlockCount = dataSectorCount / sectorsPerBlock;
+				if (dataBlockCount < 1) break;
+				bitmapByteCount = (dataBlockCount + 7) / 8;
+				bitmapSectorsNeeded =
+					(bitmapByteCount + DISK_SECTORDATASIZE - 1) / DISK_SECTORDATASIZE;
+				if (bitmapSectorsNeeded > bitmapSectorCount) break;
 
-				memset(out, 0, sizeof(*out));
-				out->magic = MYFS_MAGIC;
-				out->blockSize = blockSize;
-				out->sectorsPerBlock = spb;
-				out->totalSectors = totalSectors;
-				out->inodeSectors = inodeSectors;
-				out->totalInodes = inodeSectors * ips;
-				out->bitmapStart = 2 + inodeSectors;
-				out->bitmapSectors = bitmapSectors;
-				out->dataStart = out->bitmapStart + bitmapSectors;
-				out->totalBlocks = blocks;
-				out->freeBlocks = blocks;
-				out->rootInumber = MYFS_ROOT_INUMBER;
+				memset(layout, 0, sizeof(*layout));
+				layout->magicNumber = MYFS_MAGIC;
+				layout->blockSizeBytes = blockSizeBytes;
+				layout->sectorsPerBlock = sectorsPerBlock;
+				layout->totalSectors = totalSectors;
+				layout->inodeSectorCount = inodeSectorCount;
+				layout->totalInodes = inodeSectorCount * inodesPerSector;
+				layout->bitmapStartSector = 2 + inodeSectorCount;
+				layout->bitmapSectorCount = bitmapSectorCount;
+				layout->dataStartSector =
+					layout->bitmapStartSector + bitmapSectorCount;
+				layout->totalDataBlocks = dataBlockCount;
+				layout->freeDataBlocks = dataBlockCount;
+				layout->rootInodeNumber = MYFS_ROOT_INUMBER;
 				return 0;
 			}
 		}
-		if (inodeSectors == 1) return -1;
-		inodeSectors--;
+		if (inodeSectorCount == 1) return -1;
+		inodeSectorCount--;
 	}
 }
 
-static int createRoot(Disk *d) {
-	Inode *i;
-	unsigned int addr;
+static int createRoot(Disk *disk) {
+	Inode *rootInode;
+	unsigned int rootBlockFirstSector;
 
-	i = inodeLoad(MYFS_ROOT_INUMBER, d);
-	if (!i) return -1;
-	addr = allocBlock(d);
-	if (addr == 0) {
-		free(i);
+	rootInode = inodeLoad(MYFS_ROOT_INUMBER, disk);
+	if (!rootInode) return -1;
+	rootBlockFirstSector = allocBlock(disk);
+	if (rootBlockFirstSector == 0) {
+		free(rootInode);
 		return -1;
 	}
-	inodeSetFileType(i, FILETYPE_DIR);
-	inodeSetFileSize(i, 0);
-	inodeSetRefCount(i, 1);
-	inodeSetOwner(i, 0);
-	inodeSetGroupOwner(i, MYFS_ROOT_INUMBER);
-	inodeSetPermission(i, 0777);
-	if (inodeAddBlock(i, addr) != 0) {
-		freeBlock(d, addr);
-		free(i);
+	inodeSetFileType(rootInode, FILETYPE_DIR);
+	inodeSetFileSize(rootInode, 0);
+	inodeSetRefCount(rootInode, 1);
+	inodeSetOwner(rootInode, 0);
+	inodeSetGroupOwner(rootInode, MYFS_ROOT_INUMBER);
+	inodeSetPermission(rootInode, 0777);
+	if (inodeAddBlock(rootInode, rootBlockFirstSector) != 0) {
+		freeBlock(disk, rootBlockFirstSector);
+		free(rootInode);
 		return -1;
 	}
-	free(i);
-	sb.rootInumber = MYFS_ROOT_INUMBER;
-	inodeHint = 2;
+	free(rootInode);
+	volumeSuperblock.rootInodeNumber = MYFS_ROOT_INUMBER;
+	nextFreeInodeHint = 2;
 	return 0;
 }
 
 int myFSIsIdle (Disk *d) {
-	int i;
+	int descriptorIndex;
 	if (!d) return 0;
-	for (i = 0; i < MAX_FDS; i++) {
-		if (opens[i].used && opens[i].disk == d) return 0;
+	for (descriptorIndex = 0; descriptorIndex < MAX_FDS; descriptorIndex++) {
+		if (openFiles[descriptorIndex].isOpen &&
+		    openFiles[descriptorIndex].disk == d) return 0;
 	}
 	return 1;
 }
 
 int myFSFormat (Disk *d, unsigned int blockSize) {
-	unsigned long nsec;
-	int i;
+	unsigned long sectorCountOnDisk;
+	int descriptorIndex;
 
 	if (!d || blockSize == 0) return -1;
-	if (fsMounted && fsDisk == d) return -1;
-	for (i = 0; i < MAX_FDS; i++) {
-		if (opens[i].used && opens[i].disk == d) return -1;
+	if (isFileSystemMounted && mountedDisk == d) return -1;
+	for (descriptorIndex = 0; descriptorIndex < MAX_FDS; descriptorIndex++) {
+		if (openFiles[descriptorIndex].isOpen &&
+		    openFiles[descriptorIndex].disk == d) return -1;
 	}
 
-	nsec = diskGetNumSectors(d);
-	if (nsec == 0 || nsec > 0xfffffffful) return -1;
-	if (computeLayout((unsigned int)nsec, blockSize, &sb) < 0) return -1;
+	sectorCountOnDisk = diskGetNumSectors(d);
+	if (sectorCountOnDisk == 0 || sectorCountOnDisk > 0xfffffffful) return -1;
+	if (computeLayout((unsigned int)sectorCountOnDisk, blockSize, &volumeSuperblock) < 0)
+		return -1;
 
 	if (saveSuperblock(d) < 0) return -1;
 	if (zeroSectors(d, 1, 1) < 0) return -1;
-	if (zeroSectors(d, sb.bitmapStart, sb.bitmapSectors) < 0) return -1;
+	if (zeroSectors(d, volumeSuperblock.bitmapStartSector,
+	                volumeSuperblock.bitmapSectorCount) < 0) return -1;
 	if (initInodeArea(d) < 0) return -1;
 	if (createRoot(d) < 0) return -1;
 	if (saveSuperblock(d) < 0) return -1;
 
-	if (sb.totalBlocks > 0x7fffffffu) return -1;
-	return (int)sb.totalBlocks;
+	if (volumeSuperblock.totalDataBlocks > 0x7fffffffu) return -1;
+	return (int)volumeSuperblock.totalDataBlocks;
 }
 
 int myFSxMount (Disk *d, int x) {
-	Superblock loaded;
-	Inode *root;
-	unsigned int freeCount;
+	Superblock superblockFromDisk;
+	Inode *rootInode;
+	unsigned int freeBlockCount;
+	int isMountRequest = (x == 1);
+	int isUnmountRequest = (x == 0);
 
 	if (!d) return 0;
 
-	if (x == 1) {
-		if (fsMounted) return 0;
-		if (loadSuperblock(d, &loaded) < 0) return 0;
-		if (!superblockSane(d, &loaded)) return 0;
-		sb = loaded;
-		root = inodeLoad(sb.rootInumber, d);
-		if (!root) return 0;
-		if (inodeGetFileType(root) != FILETYPE_DIR ||
-		    inodeGetBlockAddr(root, 0) == 0) {
-			free(root);
+	if (isMountRequest) {
+		if (isFileSystemMounted) return 0;
+		if (loadSuperblock(d, &superblockFromDisk) < 0) return 0;
+		if (!superblockSane(d, &superblockFromDisk)) return 0;
+		volumeSuperblock = superblockFromDisk;
+		rootInode = inodeLoad(volumeSuperblock.rootInodeNumber, d);
+		if (!rootInode) return 0;
+		if (inodeGetFileType(rootInode) != FILETYPE_DIR ||
+		    inodeGetBlockAddr(rootInode, 0) == 0) {
+			free(rootInode);
 			return 0;
 		}
-		free(root);
-		freeCount = recountFree(d);
-		sb.freeBlocks = freeCount;
-		fsDisk = d;
-		fsMounted = 1;
-		inodeHint = 1;
+		free(rootInode);
+		freeBlockCount = recountFree(d);
+		volumeSuperblock.freeDataBlocks = freeBlockCount;
+		mountedDisk = d;
+		isFileSystemMounted = 1;
+		nextFreeInodeHint = 1;
 		if (saveSuperblock(d) < 0) {
-			fsMounted = 0;
-			fsDisk = NULL;
+			isFileSystemMounted = 0;
+			mountedDisk = NULL;
 			return 0;
 		}
 		return 1;
 	}
 
-	if (x == 0) {
-		if (!fsMounted || fsDisk != d) return 0;
+	if (isUnmountRequest) {
+		if (!isFileSystemMounted || mountedDisk != d) return 0;
 		if (!myFSIsIdle(d)) return 0;
 		if (saveSuperblock(d) < 0) return 0;
-		fsMounted = 0;
-		fsDisk = NULL;
+		isFileSystemMounted = 0;
+		mountedDisk = NULL;
 		return 1;
 	}
 	return 0;
 }
 
 int myFSOpen (Disk *d, const char *path) {
-	unsigned int ino;
-	if (!fsMounted || d != fsDisk || !path) return -1;
-	if (resolvePath(d, path, FILETYPE_REGULAR, 1, &ino) != 0) return -1;
-	return allocFd(d, ino, FILETYPE_REGULAR);
+	unsigned int inodeNumber;
+	if (!isFileSystemMounted || d != mountedDisk || !path) return -1;
+	if (resolvePath(d, path, FILETYPE_REGULAR, 1, &inodeNumber) != 0) return -1;
+	return allocFd(d, inodeNumber, FILETYPE_REGULAR);
 }
 
 int myFSRead (int fd, char *buf, unsigned int nbytes) {
-	OpenFile *f;
-	Inode *i;
-	int n;
+	OpenFile *openFile;
+	Inode *inode;
+	int bytesTransferred;
 
-	f = fdGet(fd, FILETYPE_REGULAR);
-	if (!f) return -1;
+	openFile = fdGet(fd, FILETYPE_REGULAR);
+	if (!openFile) return -1;
 	if (nbytes == 0) return 0;
 	if (!buf) return -1;
-	i = inodeLoad(f->inumber, f->disk);
-	if (!i) return -1;
-	n = readBytes(f->disk, i, f->cursor, buf, nbytes);
-	free(i);
-	if (n < 0) return -1;
-	f->cursor += (unsigned int)n;
-	return n;
+	inode = inodeLoad(openFile->inodeNumber, openFile->disk);
+	if (!inode) return -1;
+	bytesTransferred = readBytes(openFile->disk, inode, openFile->currentOffset,
+	                             buf, nbytes);
+	free(inode);
+	if (bytesTransferred < 0) return -1;
+	openFile->currentOffset += (unsigned int)bytesTransferred;
+	return bytesTransferred;
 }
 
 int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
-	OpenFile *f;
-	Inode *i;
-	int n;
+	OpenFile *openFile;
+	Inode *inode;
+	int bytesTransferred;
 
-	f = fdGet(fd, FILETYPE_REGULAR);
-	if (!f) return -1;
+	openFile = fdGet(fd, FILETYPE_REGULAR);
+	if (!openFile) return -1;
 	if (nbytes == 0) return 0;
 	if (!buf) return -1;
-	i = inodeLoad(f->inumber, f->disk);
-	if (!i) return -1;
-	n = writeBytes(f->disk, i, f->cursor, buf, nbytes);
-	free(i);
-	if (n < 0) return -1;
-	f->cursor += (unsigned int)n;
-	return n;
+	inode = inodeLoad(openFile->inodeNumber, openFile->disk);
+	if (!inode) return -1;
+	bytesTransferred = writeBytes(openFile->disk, inode, openFile->currentOffset,
+	                              buf, nbytes);
+	free(inode);
+	if (bytesTransferred < 0) return -1;
+	openFile->currentOffset += (unsigned int)bytesTransferred;
+	return bytesTransferred;
 }
 
 int myFSClose (int fd) {
 	return closeCommon(fd, FILETYPE_REGULAR);
 }
 
-/*
- * Funcoes riscadas em vermelho no enunciado. Nao fazem parte da entrega.
- * O corpo original fica comentado. As versoes ativas, logo abaixo, so
- * devolvem erro: o VFS exige os ponteiros na hora de registrar o MyFS.
- *
- * dirRemove, dirIsEmpty e dropRefAndMaybeFree so eram usadas por unlink.
- *
-static int dirRemove(Disk *d, unsigned int dirIno, const char *name,
-                     unsigned int *child) {
-	Inode *dir;
-	unsigned int size, es, off;
-
-	dir = inodeLoad(dirIno, d);
-	if (!dir) return -1;
-	if (inodeGetFileType(dir) != FILETYPE_DIR) {
-		free(dir);
-		return -1;
-	}
-	size = inodeGetFileSize(dir);
-	es = dirEntrySize();
-	for (off = 0; off + es <= size; off += es) {
-		unsigned char raw[MYFS_ENTRY_SIZE];
-		unsigned int ino;
-		char ename[MAX_FILENAME_LENGTH + 1];
-		if (ioBytes(d, dir, off, (char *)raw, es, 0) != (int)es) {
-			free(dir);
-			return -1;
-		}
-		unpackEntry(raw, &ino, ename);
-		if (ino != 0 && strcmp(ename, name) == 0) {
-			packEntry(raw, 0, "");
-			if (ioBytes(d, dir, off, (char *)raw, es, 1) != (int)es) {
-				free(dir);
-				return -1;
-			}
-			*child = ino;
-			free(dir);
-			return 0;
-		}
-	}
-	free(dir);
-	return -1;
-}
-
-static int dirIsEmpty(Disk *d, Inode *dir) {
-	unsigned int size = inodeGetFileSize(dir);
-	unsigned int es = dirEntrySize();
-	unsigned int off;
-
-	for (off = 0; off + es <= size; off += es) {
-		unsigned char raw[MYFS_ENTRY_SIZE];
-		unsigned int ino;
-		char ename[MAX_FILENAME_LENGTH + 1];
-		if (ioBytes(d, dir, off, (char *)raw, es, 0) != (int)es) return -1;
-		unpackEntry(raw, &ino, ename);
-		if (ino != 0) return 0;
-	}
-	return 1;
-}
-
-static int dropRefAndMaybeFree(Disk *d, unsigned int inumber) {
-	Inode *i;
-	unsigned int refs;
-
-	i = inodeLoad(inumber, d);
-	if (!i) return -1;
-	refs = inodeGetRefCount(i);
-	if (refs > 0) refs--;
-	inodeSetRefCount(i, refs);
-	if (inodeSave(i) < 0) {
-		free(i);
-		return -1;
-	}
-	free(i);
-	if (refs == 0 && openCount(inumber) == 0)
-		return releaseInode(d, inumber);
-	return 0;
-}
-
+//Funcao para abertura de um diretorio, a partir do caminho
+//especificado em path, no disco indicado por d, no modo Read/Write,
+//criando o diretorio se nao existir. Retorna um descritor de arquivo,
+//em caso de sucesso. Retorna -1, caso contrario.
 int myFSOpenDir (Disk *d, const char *path) {
-	unsigned int ino;
-	if (!fsMounted || d != fsDisk || !path) return -1;
-	if (resolvePath(d, path, FILETYPE_DIR, 1, &ino) != 0) return -1;
-	return allocFd(d, ino, FILETYPE_DIR);
+	return -1;
 }
 
+//Funcao para a leitura de um diretorio, identificado por um descritor
+//de arquivo existente. Os dados lidos correspondem a uma entrada de
+//diretorio na posicao atual do cursor no diretorio. O nome da entrada
+//e' copiado para filename, como uma string terminada em \0 (max 255+1).
+//O numero do inode correspondente 'a entrada e' copiado para inumber.
+//Retorna 1 se uma entrada foi lida, 0 se fim de diretorio ou -1 caso
+//mal sucedido
 int myFSReadDir (int fd, char *filename, unsigned int *inumber) {
-	OpenFile *f;
-	Inode *dir;
-	unsigned int size, es;
-
-	f = fdGet(fd, FILETYPE_DIR);
-	if (!f || !filename || !inumber) return -1;
-	dir = inodeLoad(f->inumber, f->disk);
-	if (!dir) return -1;
-	size = inodeGetFileSize(dir);
-	es = dirEntrySize();
-	if (es == 0 || (f->cursor % es) != 0) {
-		free(dir);
-		return -1;
-	}
-
-	while (f->cursor + es <= size) {
-		unsigned char raw[MYFS_ENTRY_SIZE];
-		unsigned int ino;
-		char ename[MAX_FILENAME_LENGTH + 1];
-		unsigned int at = f->cursor;
-		f->cursor += es;
-		if (ioBytes(f->disk, dir, at, (char *)raw, es, 0) != (int)es) {
-			free(dir);
-			return -1;
-		}
-		unpackEntry(raw, &ino, ename);
-		if (ino == 0) continue;
-		memcpy(filename, ename, MAX_FILENAME_LENGTH + 1);
-		filename[MAX_FILENAME_LENGTH] = '\0';
-		*inumber = ino;
-		free(dir);
-		return 1;
-	}
-	free(dir);
-	return 0;
+	return -1;
 }
 
+//Funcao para adicionar uma entrada a um diretorio, identificado por um
+//descritor de arquivo existente. A nova entrada tera' o nome indicado
+//por filename e apontara' para o numero de i-node indicado por inumber.
+//Retorna 0 caso bem sucedido, ou -1 caso contrario.
 int myFSLink (int fd, const char *filename, unsigned int inumber) {
-	OpenFile *f;
-	Inode *target;
-	unsigned int type, refs;
-
-	f = fdGet(fd, FILETYPE_DIR);
-	if (!f || !filename || filename[0] == '\0') return -1;
-	if (strlen(filename) > MAX_FILENAME_LENGTH) return -1;
-	if (strcmp(filename, ".") == 0 || strcmp(filename, "..") == 0) return -1;
-	if (inumber < 1 || inumber > sb.totalInodes) return -1;
-
-	target = inodeLoad(inumber, f->disk);
-	if (!target) return -1;
-	type = inodeGetFileType(target);
-	if (type != FILETYPE_REGULAR || inodeGetBlockAddr(target, 0) == 0) {
-		free(target);
-		return -1;
-	}
-	refs = inodeGetRefCount(target) + 1;
-	inodeSetRefCount(target, refs);
-	if (inodeSave(target) < 0) {
-		free(target);
-		return -1;
-	}
-	if (dirInsert(f->disk, f->inumber, filename, inumber) != 0) {
-		inodeSetRefCount(target, refs - 1);
-		inodeSave(target);
-		free(target);
-		return -1;
-	}
-	free(target);
-	return 0;
+	return -1;
 }
 
+//Funcao para remover uma entrada existente em um diretorio, 
+//identificado por um descritor de arquivo existente. A entrada e'
+//identificada pelo nome indicado em filename. Retorna 0 caso bem
+//sucedido, ou -1 caso contrario.
 int myFSUnlink (int fd, const char *filename) {
-	OpenFile *f;
-	unsigned int child = 0;
-	Inode *target;
-	unsigned int type;
-	int empty;
-
-	f = fdGet(fd, FILETYPE_DIR);
-	if (!f || !filename || filename[0] == '\0') return -1;
-	if (strcmp(filename, ".") == 0 || strcmp(filename, "..") == 0) return -1;
-	if (dirRemove(f->disk, f->inumber, filename, &child) != 0) return -1;
-
-	target = inodeLoad(child, f->disk);
-	if (!target || child == sb.rootInumber) {
-		dirInsert(f->disk, f->inumber, filename, child);
-		if (target) free(target);
-		return -1;
-	}
-	type = inodeGetFileType(target);
-	if (type == FILETYPE_DIR) {
-		if (openCount(child) > 0) {
-			dirInsert(f->disk, f->inumber, filename, child);
-			free(target);
-			return -1;
-		}
-		empty = dirIsEmpty(f->disk, target);
-		if (empty != 1) {
-			dirInsert(f->disk, f->inumber, filename, child);
-			free(target);
-			return -1;
-		}
-	}
-	free(target);
-	return dropRefAndMaybeFree(f->disk, child);
+	return -1;
 }
 
+//Funcao para fechar um diretorio, identificado por um descritor de
+//arquivo existente. Retorna 0 caso bem sucedido, ou -1 caso contrario.	
 int myFSCloseDir (int fd) {
-	return closeCommon(fd, FILETYPE_DIR);
-}
-*/
-
-int myFSOpenDir (Disk *d, const char *path) {
-	(void)d;
-	(void)path;
-	return -1;
-}
-
-int myFSReadDir (int fd, char *filename, unsigned int *inumber) {
-	(void)fd;
-	(void)filename;
-	(void)inumber;
-	return -1;
-}
-
-int myFSLink (int fd, const char *filename, unsigned int inumber) {
-	(void)fd;
-	(void)filename;
-	(void)inumber;
-	return -1;
-}
-
-int myFSUnlink (int fd, const char *filename) {
-	(void)fd;
-	(void)filename;
-	return -1;
-}
-
-int myFSCloseDir (int fd) {
-	(void)fd;
 	return -1;
 }
 
@@ -1263,11 +1148,11 @@ static FSInfo myfsInfo = {
 };
 
 int installMyFS (void) {
-	int slot;
-	if (fsRegistered) return 0;
-	memset(opens, 0, sizeof(opens));
-	slot = vfsRegisterFS(&myfsInfo);
-	if (slot < 0) return -1;
-	fsRegistered = 1;
-	return slot;
+	int registrationResult;
+	if (isFileSystemRegistered) return 0;
+	memset(openFiles, 0, sizeof(openFiles));
+	registrationResult = vfsRegisterFS(&myfsInfo);
+	if (registrationResult < 0) return -1;
+	isFileSystemRegistered = 1;
+	return registrationResult;
 }
